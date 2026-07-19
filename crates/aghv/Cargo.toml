@@ -1,0 +1,27 @@
+[package]
+name = "aghv"
+description = "Command-line interface for Agent Hypervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "aghv"
+path = "src/main.rs"
+
+[dependencies]
+aghv-audit = { workspace = true }
+aghv-core = { workspace = true }
+aghv-policy = { workspace = true }
+aghv-sandbox = { workspace = true }
+aghv-snapshot = { workspace = true }
+anyhow = { workspace = true }
+clap = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+
+[lints]
+workspace = true

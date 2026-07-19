@@ -1,0 +1,18 @@
+[package]
+name = "aghv-snapshot"
+description = "Snapshot, rollback, and replay support for Agent Hypervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aghv-core = { workspace = true }
+chrono = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true
