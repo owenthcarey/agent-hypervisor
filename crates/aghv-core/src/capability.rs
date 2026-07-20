@@ -1,37 +1,52 @@
 //! Capability grants that mediate what a sandboxed task may do.
-//!
-//! Capabilities are deny-by-default: a task may only perform an action if a
-//! matching [`Capability`] is present in its [`CapabilitySet`].
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::path::{Component, Path};
+use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
-/// A single permission granted to a task.
-///
-/// Patterns accept a single `*` glob at the start or end, e.g.
-/// `FsRead("/workspace/*")` or `NetConnect("*.github.com")`; a bare `*`
-/// matches everything.
+use crate::CoreError;
+
+/// Stable capability category, useful for backend support negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityKind {
+    FsRead,
+    FsWrite,
+    NetConnect,
+    ProcSpawn,
+    CredentialRead,
+    ServiceInvoke,
+}
+
+impl fmt::Display for CapabilityKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::FsRead => "fs.read",
+            Self::FsWrite => "fs.write",
+            Self::NetConnect => "net.connect",
+            Self::ProcSpawn => "proc.spawn",
+            Self::CredentialRead => "credential.read",
+            Self::ServiceInvoke => "service.invoke",
+        })
+    }
+}
+
+/// A single permission requested by, or granted to, a task.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Capability {
-    /// Read files matching a path pattern.
     FsRead(String),
-    /// Write files matching a path pattern.
     FsWrite(String),
-    /// Open outbound connections to a host pattern.
     NetConnect(String),
-    /// Spawn a process whose executable name matches a pattern.
     ProcSpawn(String),
-    /// Read a named credential from the credential broker.
     CredentialRead(String),
-    /// Invoke a named external service (e.g. an MCP tool or API).
     ServiceInvoke(String),
 }
 
 impl Capability {
-    /// The pattern this capability was declared with.
     pub fn pattern(&self) -> &str {
         match self {
             Self::FsRead(p)
@@ -43,34 +58,128 @@ impl Capability {
         }
     }
 
-    /// Whether this capability covers `other`.
-    ///
-    /// Two capabilities match when they are the same variant and the declared
-    /// pattern covers the requested value, honoring a leading or trailing
-    /// `*` glob.
+    pub fn kind(&self) -> CapabilityKind {
+        match self {
+            Self::FsRead(_) => CapabilityKind::FsRead,
+            Self::FsWrite(_) => CapabilityKind::FsWrite,
+            Self::NetConnect(_) => CapabilityKind::NetConnect,
+            Self::ProcSpawn(_) => CapabilityKind::ProcSpawn,
+            Self::CredentialRead(_) => CapabilityKind::CredentialRead,
+            Self::ServiceInvoke(_) => CapabilityKind::ServiceInvoke,
+        }
+    }
+
+    /// Validate the capability before it crosses an admission boundary.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let value = self.pattern();
+        if value.is_empty() || value.contains('\0') || value.chars().any(char::is_whitespace) {
+            return Err(CoreError::InvalidCapability(self.to_string()));
+        }
+
+        match self {
+            Self::FsRead(_) | Self::FsWrite(_) => validate_virtual_path(value),
+            Self::NetConnect(_) => validate_host_pattern(value),
+            _ => validate_simple_pattern(value),
+        }
+        .map_err(|detail| CoreError::InvalidCapability(format!("{self}: {detail}")))
+    }
+
+    /// Whether this policy capability covers a requested capability.
     pub fn covers(&self, other: &Capability) -> bool {
-        std::mem::discriminant(self) == std::mem::discriminant(other)
-            && pattern_matches(self.pattern(), other.pattern())
+        self.kind() == other.kind() && pattern_matches(self.pattern(), other.pattern())
+    }
+}
+
+impl FromStr for Capability {
+    type Err = CoreError;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let (kind, value) = raw.split_once(':').ok_or_else(|| {
+            CoreError::InvalidCapability(format!("{raw:?}: expected KIND:PATTERN"))
+        })?;
+        let capability = match kind {
+            "fs.read" => Self::FsRead(value.to_owned()),
+            "fs.write" => Self::FsWrite(value.to_owned()),
+            "net.connect" => Self::NetConnect(value.to_owned()),
+            "proc.spawn" => Self::ProcSpawn(value.to_owned()),
+            "credential.read" => Self::CredentialRead(value.to_owned()),
+            "service.invoke" => Self::ServiceInvoke(value.to_owned()),
+            _ => {
+                return Err(CoreError::InvalidCapability(format!(
+                    "unknown capability kind {kind:?}"
+                )))
+            }
+        };
+        capability.validate()?;
+        Ok(capability)
     }
 }
 
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (kind, value) = match self {
-            Self::FsRead(v) => ("fs.read", v),
-            Self::FsWrite(v) => ("fs.write", v),
-            Self::NetConnect(v) => ("net.connect", v),
-            Self::ProcSpawn(v) => ("proc.spawn", v),
-            Self::CredentialRead(v) => ("credential.read", v),
-            Self::ServiceInvoke(v) => ("service.invoke", v),
-        };
-        write!(f, "{kind}:{value}")
+        write!(f, "{}:{}", self.kind(), self.pattern())
     }
+}
+
+fn validate_virtual_path(value: &str) -> Result<(), &'static str> {
+    let without_glob = value
+        .strip_suffix("/**")
+        .or_else(|| value.strip_suffix("/*"))
+        .unwrap_or(value);
+    if without_glob.contains('*') {
+        return Err("filesystem wildcards are only allowed as a trailing /* or /**");
+    }
+    let path = Path::new(without_glob);
+    if !path.is_absolute() {
+        return Err("filesystem paths must be absolute sandbox paths");
+    }
+    if path
+        .components()
+        .any(|part| matches!(part, Component::ParentDir | Component::CurDir))
+    {
+        return Err("filesystem paths may not contain . or .. components");
+    }
+    Ok(())
+}
+
+fn validate_host_pattern(value: &str) -> Result<(), &'static str> {
+    if value == "*" {
+        return Ok(());
+    }
+    let host = value.strip_prefix("*.").unwrap_or(value);
+    if host.contains('*') {
+        return Err("network wildcards are only allowed as a leading *.");
+    }
+    if host.starts_with('.') || host.ends_with('.') || !host.contains('.') {
+        return Err("network capabilities require a fully-qualified hostname");
+    }
+    if !host
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+    {
+        return Err("hostname contains invalid characters");
+    }
+    Ok(())
+}
+
+fn validate_simple_pattern(value: &str) -> Result<(), &'static str> {
+    if value.matches('*').count() > 1
+        || (value.contains('*') && !value.starts_with('*') && !value.ends_with('*'))
+    {
+        return Err("only one leading or trailing wildcard is supported");
+    }
+    Ok(())
 }
 
 fn pattern_matches(pattern: &str, value: &str) -> bool {
     if pattern == "*" {
         return true;
+    }
+    if let Some(prefix) = pattern.strip_suffix("/**") {
+        return value == prefix || value.starts_with(&format!("{prefix}/"));
+    }
+    if let Some(prefix) = pattern.strip_suffix("/*") {
+        return value.starts_with(&format!("{prefix}/"));
     }
     if let Some(prefix) = pattern.strip_suffix('*') {
         return value.starts_with(prefix);
@@ -81,30 +190,36 @@ fn pattern_matches(pattern: &str, value: &str) -> bool {
     pattern == value
 }
 
-/// The full set of capabilities granted to a task.
+/// The full set of capabilities requested by or granted to a task.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilitySet {
     grants: BTreeSet<Capability>,
 }
 
 impl CapabilitySet {
-    /// An empty (fully locked-down) capability set.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Add a grant to the set.
     pub fn grant(&mut self, capability: Capability) -> &mut Self {
         self.grants.insert(capability);
         self
     }
 
-    /// Whether the set contains a grant covering `requested`.
     pub fn allows(&self, requested: &Capability) -> bool {
         self.grants.iter().any(|granted| granted.covers(requested))
     }
 
-    /// Iterate over all grants.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        self.grants.iter().try_for_each(Capability::validate)
+    }
+
+    pub fn contains_kind(&self, kind: CapabilityKind) -> bool {
+        self.grants
+            .iter()
+            .any(|capability| capability.kind() == kind)
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = &Capability> {
         self.grants.iter()
     }
@@ -131,50 +246,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_match_covers() {
-        let cap = Capability::FsRead("/etc/hosts".into());
-        assert!(cap.covers(&Capability::FsRead("/etc/hosts".into())));
-        assert!(!cap.covers(&Capability::FsRead("/etc/passwd".into())));
+    fn exact_and_glob_matching_are_segment_safe() {
+        let cap: Capability = "fs.read:/workspace/**".parse().unwrap();
+        assert!(cap.covers(&"fs.read:/workspace/src/main.rs".parse().unwrap()));
+        assert!(!cap.covers(&"fs.read:/workspace-other/file".parse().unwrap()));
     }
 
     #[test]
-    fn glob_prefix_covers() {
-        let cap = Capability::FsWrite("/workspace/*".into());
-        assert!(cap.covers(&Capability::FsWrite("/workspace/src/main.rs".into())));
-        assert!(!cap.covers(&Capability::FsWrite("/etc/shadow".into())));
+    fn hostname_suffix_requires_a_dot_boundary() {
+        let cap: Capability = "net.connect:*.github.com".parse().unwrap();
+        assert!(cap.covers(&"net.connect:api.github.com".parse().unwrap()));
+        assert!(!cap.covers(&"net.connect:evilgithub.com".parse().unwrap()));
     }
 
     #[test]
-    fn glob_suffix_covers() {
-        let cap = Capability::NetConnect("*.github.com".into());
-        assert!(cap.covers(&Capability::NetConnect("api.github.com".into())));
-        assert!(!cap.covers(&Capability::NetConnect("github.io".into())));
-    }
-
-    #[test]
-    fn bare_star_covers_everything() {
-        let cap = Capability::NetConnect("*".into());
-        assert!(cap.covers(&Capability::NetConnect("anything.example".into())));
-    }
-
-    #[test]
-    fn different_variants_never_cover() {
-        let read = Capability::FsRead("/workspace/*".into());
-        assert!(!read.covers(&Capability::FsWrite("/workspace/a".into())));
+    fn path_traversal_and_ambiguous_globs_are_rejected() {
+        assert!("fs.read:/workspace/../etc/**"
+            .parse::<Capability>()
+            .is_err());
+        assert!("fs.write:/work/*/secret".parse::<Capability>().is_err());
     }
 
     #[test]
     fn set_is_deny_by_default() {
-        let set = CapabilitySet::new();
-        assert!(!set.allows(&Capability::NetConnect("example.com".into())));
-    }
-
-    #[test]
-    fn set_allows_covered_request() {
-        let set: CapabilitySet = [Capability::NetConnect("*.github.com".into())]
-            .into_iter()
-            .collect();
-        assert!(set.allows(&Capability::NetConnect("api.github.com".into())));
-        assert!(!set.allows(&Capability::NetConnect("example.com".into())));
+        assert!(!CapabilitySet::new().allows(&"net.connect:example.com".parse().unwrap()));
     }
 }

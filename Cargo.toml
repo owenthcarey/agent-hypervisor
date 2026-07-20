@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/aghv-core",
     "crates/aghv-policy",
+    "crates/aghv-executor",
     "crates/aghv-sandbox",
     "crates/aghv-audit",
     "crates/aghv-snapshot",
@@ -19,6 +20,7 @@ rust-version = "1.85"
 [workspace.dependencies]
 aghv-core = { path = "crates/aghv-core" }
 aghv-policy = { path = "crates/aghv-policy" }
+aghv-executor = { path = "crates/aghv-executor" }
 aghv-sandbox = { path = "crates/aghv-sandbox" }
 aghv-audit = { path = "crates/aghv-audit" }
 aghv-snapshot = { path = "crates/aghv-snapshot" }
@@ -26,10 +28,12 @@ aghv-snapshot = { path = "crates/aghv-snapshot" }
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 thiserror = "2"
+toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }

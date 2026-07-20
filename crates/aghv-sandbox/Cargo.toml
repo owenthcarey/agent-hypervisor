@@ -9,10 +9,16 @@ rust-version.workspace = true
 
 [dependencies]
 aghv-core = { workspace = true }
+aghv-executor = { workspace = true }
 chrono = { workspace = true }
+libc = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
 thiserror = { workspace = true }
-tracing = { workspace = true }
+
+[dev-dependencies]
+aghv-policy = { workspace = true }
 
 [lints]
 workspace = true

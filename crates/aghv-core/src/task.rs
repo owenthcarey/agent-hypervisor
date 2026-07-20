@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::str::FromStr;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -20,6 +21,14 @@ impl TaskId {
     #[allow(clippy::new_without_default)]
     pub fn new() -> Self {
         Self(Uuid::new_v4())
+    }
+}
+
+impl FromStr for TaskId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Uuid::parse_str(value).map(Self)
     }
 }
 
@@ -47,14 +56,23 @@ pub enum TaskStatus {
     Cancelled,
 }
 
+/// Why an executing task stopped.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TerminationReason {
+    Exit(i32),
+    Signal(i32),
+    WallTimeExceeded,
+}
+
 impl TaskStatus {
     /// Whether a transition from `self` to `next` is legal.
     pub fn can_transition_to(self, next: TaskStatus) -> bool {
         use TaskStatus::{AwaitingApproval, Cancelled, Completed, Failed, Pending, Running};
         matches!(
             (self, next),
-            (Pending, AwaitingApproval | Running | Cancelled)
-                | (AwaitingApproval, Running | Cancelled)
+            (Pending, AwaitingApproval | Running | Failed | Cancelled)
+                | (AwaitingApproval, Running | Failed | Cancelled)
                 | (Running, Completed | Failed | Cancelled)
         )
     }
@@ -103,6 +121,20 @@ impl TaskSpec {
     pub fn with_limits(mut self, limits: ResourceLimits) -> Self {
         self.limits = limits;
         self
+    }
+
+    /// Validate all untrusted task inputs before policy evaluation.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if self.command.is_empty() || self.command[0].is_empty() {
+            return Err(CoreError::InvalidTask("command must not be empty".into()));
+        }
+        if self.command.iter().any(|argument| argument.contains('\0')) {
+            return Err(CoreError::InvalidTask(
+                "command arguments may not contain NUL bytes".into(),
+            ));
+        }
+        self.capabilities.validate()?;
+        self.limits.validate()
     }
 }
 
@@ -171,5 +203,10 @@ mod tests {
     fn cannot_complete_without_running() {
         let mut t = task();
         assert!(t.transition(TaskStatus::Completed).is_err());
+    }
+
+    #[test]
+    fn task_input_validation_rejects_empty_commands() {
+        assert!(TaskSpec::new("empty", vec![]).validate().is_err());
     }
 }

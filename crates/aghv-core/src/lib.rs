@@ -10,7 +10,7 @@ pub mod error;
 pub mod limits;
 pub mod task;
 
-pub use capability::{Capability, CapabilitySet};
+pub use capability::{Capability, CapabilityKind, CapabilitySet};
 pub use error::CoreError;
 pub use limits::ResourceLimits;
-pub use task::{TaskId, TaskSpec, TaskStatus};
+pub use task::{Task, TaskId, TaskSpec, TaskStatus, TerminationReason};

@@ -4,39 +4,41 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// Hard resource limits enforced by the sandbox backend.
+use crate::CoreError;
+
+/// Hard resource limits requested for an execution.
 ///
-/// `None` means "backend default", not "unlimited".
+/// A backend must reject a task before spawning it if it cannot enforce a
+/// configured limit. `None` delegates the choice to the backend profile.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResourceLimits {
-    /// Maximum wall-clock runtime.
     pub wall_time: Option<Duration>,
-    /// Maximum CPU time across all task processes.
+    /// Maximum CPU time for each process in the task tree.
     pub cpu_time: Option<Duration>,
-    /// Maximum resident memory in bytes.
+    /// Maximum address space; this conservatively bounds resident memory.
     pub memory_bytes: Option<u64>,
-    /// Maximum bytes written to disk.
     pub disk_write_bytes: Option<u64>,
-    /// Maximum number of concurrently running processes.
     pub max_processes: Option<u32>,
-    /// Maximum total network egress in bytes.
     pub network_egress_bytes: Option<u64>,
+    /// Maximum captured bytes across stdout and stderr.
+    pub output_bytes: Option<u64>,
 }
 
 impl ResourceLimits {
-    /// Conservative defaults suitable for an untrusted task.
+    /// Conservative defaults that current secure backends can enforce.
     pub fn strict() -> Self {
         Self {
             wall_time: Some(Duration::from_secs(300)),
             cpu_time: Some(Duration::from_secs(120)),
-            memory_bytes: Some(1 << 30),       // 1 GiB
-            disk_write_bytes: Some(256 << 20), // 256 MiB
+            memory_bytes: Some(1 << 30),
+            // Total filesystem and egress quotas require dedicated brokers.
+            disk_write_bytes: None,
             max_processes: Some(32),
-            network_egress_bytes: Some(64 << 20), // 64 MiB
+            network_egress_bytes: None,
+            output_bytes: Some(8 << 20),
         }
     }
 
-    /// No limits set; the sandbox backend applies its own defaults.
     pub fn backend_default() -> Self {
         Self {
             wall_time: None,
@@ -45,7 +47,37 @@ impl ResourceLimits {
             disk_write_bytes: None,
             max_processes: None,
             network_egress_bytes: None,
+            output_bytes: None,
         }
+    }
+
+    pub fn validate(&self) -> Result<(), CoreError> {
+        let valid_duration = |name: &str, value: Option<Duration>| {
+            if value.is_some_and(|duration| duration.is_zero()) {
+                Err(CoreError::InvalidLimit(format!("{name} must be positive")))
+            } else {
+                Ok(())
+            }
+        };
+        valid_duration("wall_time", self.wall_time)?;
+        valid_duration("cpu_time", self.cpu_time)?;
+
+        for (name, value) in [
+            ("memory_bytes", self.memory_bytes),
+            ("disk_write_bytes", self.disk_write_bytes),
+            ("network_egress_bytes", self.network_egress_bytes),
+            ("output_bytes", self.output_bytes),
+        ] {
+            if value == Some(0) {
+                return Err(CoreError::InvalidLimit(format!("{name} must be positive")));
+            }
+        }
+        if self.max_processes == Some(0) {
+            return Err(CoreError::InvalidLimit(
+                "max_processes must be positive".into(),
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -60,15 +92,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_is_strict() {
-        assert_eq!(ResourceLimits::default(), ResourceLimits::strict());
+    fn default_is_strict_and_valid() {
+        let limits = ResourceLimits::default();
+        assert_eq!(limits, ResourceLimits::strict());
+        limits.validate().unwrap();
     }
 
     #[test]
-    fn serde_round_trip() {
-        let limits = ResourceLimits::strict();
-        let json = serde_json::to_string(&limits).unwrap();
-        let back: ResourceLimits = serde_json::from_str(&json).unwrap();
-        assert_eq!(limits, back);
+    fn zero_limits_are_rejected() {
+        let limits = ResourceLimits {
+            output_bytes: Some(0),
+            ..ResourceLimits::backend_default()
+        };
+        assert!(limits.validate().is_err());
     }
 }

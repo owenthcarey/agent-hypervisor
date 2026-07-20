@@ -30,6 +30,15 @@ pub enum Decision {
     Deny { reason: DecisionReason },
 }
 
+/// Stable, serialization-friendly verdict without its explanation payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Allow,
+    RequireApproval,
+    Deny,
+}
+
 impl Decision {
     pub fn is_allow(&self) -> bool {
         matches!(self, Self::Allow { .. })
@@ -37,5 +46,21 @@ impl Decision {
 
     pub fn is_deny(&self) -> bool {
         matches!(self, Self::Deny { .. })
+    }
+
+    pub fn verdict(&self) -> Verdict {
+        match self {
+            Self::Allow { .. } => Verdict::Allow,
+            Self::RequireApproval { .. } => Verdict::RequireApproval,
+            Self::Deny { .. } => Verdict::Deny,
+        }
+    }
+
+    pub fn reason(&self) -> &DecisionReason {
+        match self {
+            Self::Allow { reason } | Self::RequireApproval { reason } | Self::Deny { reason } => {
+                reason
+            }
+        }
     }
 }

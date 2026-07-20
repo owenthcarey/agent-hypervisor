@@ -5,9 +5,11 @@
 //! gate, or is denied outright.
 
 pub mod approval;
+pub mod config;
 pub mod decision;
 pub mod engine;
 
 pub use approval::{ApprovalGate, ApprovalOutcome, AutoApprove, DenyAll};
-pub use decision::{Decision, DecisionReason};
-pub use engine::{Policy, PolicyEngine, Rule, RuleAction};
+pub use config::PolicyLoadError;
+pub use decision::{Decision, DecisionReason, Verdict};
+pub use engine::{CapabilityEvaluation, Policy, PolicyEngine, PolicyEvaluation, Rule, RuleAction};

@@ -1,0 +1,18 @@
+version = 1
+name = "development"
+default_action = "deny"
+
+[[rules]]
+name = "read-workspace"
+capability = "fs.read:/workspace/**"
+action = "allow"
+
+[[rules]]
+name = "write-workspace"
+capability = "fs.write:/workspace/**"
+action = "allow"
+
+[[rules]]
+name = "approve-network"
+capability = "net.connect:*"
+action = "require_approval"
