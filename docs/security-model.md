@@ -49,6 +49,23 @@ approval keys, and output artifacts use mode `0600` on Unix. On Unix, per-task
 advisory locks serialize state changes across CLI processes. State is bound
 back to the immutable request digest and retains revisioned lifecycle history.
 
+Every durable state transition and security decision is placed in a per-task
+audit outbox as part of the same atomic state replacement. Entries retain a
+per-task sequence, stable event ID, exact typed event, creation time, and—after delivery—the
+global audit sequence and record hash. Delivery to the JSONL hash chain is
+idempotent. A crash after the state replacement leaves a pending entry; a
+crash after the append but before acknowledging it finds the identical event
+ID and records its existing location instead of appending a duplicate. Reuse
+of an ID with different contents fails closed.
+
+If a crash interrupts the audit record/checkpoint pair itself, reconciliation
+accepts only a valid chain prefix identified by the prior checkpoint. Complete
+tail records must exactly match pending event IDs and payloads before the
+checkpoint can advance. A partial final JSON fragment can be truncated only
+when the preceding records exactly match the checkpoint and a durable event is
+still pending for retry. Unrelated, malformed interior, or unbound tails remain
+integrity failures.
+
 Approvals are HMAC-SHA-256 authenticated with a random store-local key. The
 authenticated material includes the task ID, exact request digest, decision,
 approver, reason, timestamps, authority identity, and nonce. Execution verifies
@@ -64,6 +81,19 @@ alive, terminates a surviving worker process group, and marks the task failed
 rather than retrying work whose effects may already have occurred. Recovery of
 a started worker fails closed where equivalent liveness and group cleanup are
 unavailable.
+
+On Linux, leases also record process identities derived from the kernel boot ID
+and `/proc` start time for the executor and worker group leader. Recovery does
+not treat a reused PID as the original process. Where a platform cannot provide
+that identity, recovery retains the earlier conservative liveness behavior.
+
+Stdout and stderr are written by atomic replacement and described by a durable
+artifact manifest containing exact captured sizes and SHA-256 digests. The
+manifest is bound to the task directory and cross-checked against execution
+outcomes. Loading or verifying a task rejects symlink substitution, path
+rebinding, missing files, size changes, and content changes. Observed stream
+digests remain separate from artifact digests because captured artifacts may
+be intentionally truncated by the shared output limit.
 
 The HMAC authority assumes the untrusted task cannot read the control store. It
 does not distinguish two unsandboxed processes running under the same host user

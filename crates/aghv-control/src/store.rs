@@ -2,18 +2,22 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::time::Duration;
 
+use aghv_audit::{AuditEvent, AuditRecord, FileAuditLog};
 use aghv_core::{TaskId, TaskStatus, TerminationReason};
 use aghv_executor::PreparedAdmission;
 use chrono::{TimeDelta, Utc};
 use serde::de::DeserializeOwned;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
-    ApprovalDecision, ApprovalEnvelope, CancellationRequest, ExecutionLease, ExecutionOutcome,
-    LocalApprovalAuthority, PersistedTask, StoredRequest, TaskState, TaskSummary,
+    ApprovalDecision, ApprovalEnvelope, ArtifactDescriptor, ArtifactManifest, CancellationRequest,
+    ExecutionLease, ExecutionOutcome, LocalApprovalAuthority, PersistedTask, StoredRequest,
+    TaskState, TaskSummary, CONTROL_SCHEMA_VERSION,
 };
 
 const REQUEST_FILE: &str = "request.json";
@@ -70,6 +74,43 @@ pub enum ControlError {
     Integrity(String),
     #[error("admission error: {0}")]
     Admission(String),
+    #[error("audit reconciliation error: {0}")]
+    Audit(#[from] aghv_audit::AuditError),
+    #[error("task {0} has no bound audit log")]
+    MissingAuditLog(TaskId),
+}
+
+#[derive(Debug, Clone)]
+pub struct BackendSelectionAudit {
+    pub backend: String,
+    pub plan_digest: String,
+    pub security_level: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AuditReconciliation {
+    pub task_id: TaskId,
+    pub audit_path: PathBuf,
+    pub total_events: usize,
+    pub pending_before: usize,
+    pub appended: usize,
+    pub already_present: usize,
+    pub audit_records: usize,
+    pub audit_head_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskVerification {
+    pub task_id: TaskId,
+    pub request_digest: String,
+    pub status: TaskStatus,
+    pub control_schema_version: u32,
+    pub state_revision: u64,
+    pub audit_path: PathBuf,
+    pub audit_events: usize,
+    pub audit_records: usize,
+    pub audit_head_hash: Option<String>,
+    pub artifact_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -152,7 +193,176 @@ impl ControlStore {
         self.load_unlocked(task_id)
     }
 
+    pub fn reconcile_audit(&self, task_id: TaskId) -> Result<AuditReconciliation, ControlError> {
+        let pending_by_path = self.pending_events_by_audit()?;
+        let task = self.load(task_id)?;
+        let audit_path = task
+            .request
+            .requirements
+            .audit_log
+            .as_ref()
+            .ok_or(ControlError::MissingAuditLog(task_id))?;
+        let authorized_tail = pending_by_path.get(audit_path).cloned().unwrap_or_default();
+        self.reconcile_audit_authorized(task_id, authorized_tail)
+    }
+
+    fn reconcile_audit_authorized(
+        &self,
+        task_id: TaskId,
+        mut authorized_tail: Vec<(String, AuditEvent)>,
+    ) -> Result<AuditReconciliation, ControlError> {
+        let task_dir = self.require_task_dir(task_id)?;
+        let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
+        let mut task = self.load_unlocked(task_id)?;
+        let audit_path = task
+            .request
+            .requirements
+            .audit_log
+            .clone()
+            .ok_or(ControlError::MissingAuditLog(task_id))?;
+        let pending_before = task
+            .state
+            .audit_events
+            .iter()
+            .filter(|entry| entry.delivered_at.is_none())
+            .count();
+        let mut appended = 0;
+        let mut already_present = 0;
+        let pending_events: Vec<_> = task
+            .state
+            .audit_events
+            .iter()
+            .filter(|entry| entry.delivered_at.is_none())
+            .map(|entry| (entry.event_id.clone(), entry.event.clone()))
+            .collect();
+        for pending in &pending_events {
+            if !authorized_tail
+                .iter()
+                .any(|(event_id, _)| event_id == &pending.0)
+            {
+                authorized_tail.push(pending.clone());
+            }
+        }
+        let mut log = FileAuditLog::open_reconcile_wait(
+            &audit_path,
+            &authorized_tail,
+            Duration::from_secs(5),
+        )?;
+        verify_audit_entries(&task.state.audit_events, log.records())?;
+        if pending_before > 0 {
+            for entry in task
+                .state
+                .audit_events
+                .iter_mut()
+                .filter(|entry| entry.delivered_at.is_none())
+            {
+                let outcome = log.append_idempotent(&entry.event_id, entry.event.clone())?;
+                if outcome.appended {
+                    appended += 1;
+                } else {
+                    already_present += 1;
+                }
+                entry.delivered_at = Some(Utc::now());
+                entry.record_sequence = Some(outcome.record.seq);
+                entry.record_hash = Some(outcome.record.hash);
+            }
+            task.state.verify_for(&task.request)?;
+            verify_audit_entries(&task.state.audit_events, log.records())?;
+            self.save_state(&task.state)?;
+        }
+        Ok(AuditReconciliation {
+            task_id,
+            audit_path,
+            total_events: task.state.audit_events.len(),
+            pending_before,
+            appended,
+            already_present,
+            audit_records: log.records().len(),
+            audit_head_hash: log.records().last().map(|record| record.hash.clone()),
+        })
+    }
+
+    pub fn reconcile_all_audits(&self) -> Result<Vec<AuditReconciliation>, ControlError> {
+        let task_ids = self.task_ids()?;
+        let pending_by_path = self.pending_events_by_audit()?;
+        let mut reconciled = Vec::with_capacity(task_ids.len());
+        for task_id in task_ids {
+            let task = self.load(task_id)?;
+            let audit_path = task
+                .request
+                .requirements
+                .audit_log
+                .as_ref()
+                .ok_or(ControlError::MissingAuditLog(task_id))?;
+            reconciled.push(self.reconcile_audit_authorized(
+                task_id,
+                pending_by_path.get(audit_path).cloned().unwrap_or_default(),
+            )?);
+        }
+        Ok(reconciled)
+    }
+
+    fn pending_events_by_audit(
+        &self,
+    ) -> Result<std::collections::BTreeMap<PathBuf, Vec<(String, AuditEvent)>>, ControlError> {
+        let mut pending = std::collections::BTreeMap::<PathBuf, Vec<_>>::new();
+        for task_id in self.task_ids()? {
+            let task = self.load(task_id)?;
+            let Some(audit_path) = task.request.requirements.audit_log else {
+                continue;
+            };
+            pending.entry(audit_path).or_default().extend(
+                task.state
+                    .audit_events
+                    .into_iter()
+                    .filter(|entry| entry.delivered_at.is_none())
+                    .map(|entry| (entry.event_id, entry.event)),
+            );
+        }
+        Ok(pending)
+    }
+
+    pub fn verify_task(&self, task_id: TaskId) -> Result<TaskVerification, ControlError> {
+        let reconciliation = self.reconcile_audit(task_id)?;
+        let task = self.load(task_id)?;
+        let audit_path = task
+            .request
+            .requirements
+            .audit_log
+            .clone()
+            .ok_or(ControlError::MissingAuditLog(task_id))?;
+        let artifact_bytes = task.state.artifacts.as_ref().map_or(0, |manifest| {
+            manifest.stdout.bytes.saturating_add(manifest.stderr.bytes)
+        });
+        Ok(TaskVerification {
+            task_id,
+            request_digest: task.request.request_digest,
+            status: task.state.status,
+            control_schema_version: task.state.schema_version,
+            state_revision: task.state.revision,
+            audit_path,
+            audit_events: task.state.audit_events.len(),
+            audit_records: reconciliation.audit_records,
+            audit_head_hash: reconciliation.audit_head_hash,
+            artifact_bytes,
+        })
+    }
+
+    pub fn verify_all(&self) -> Result<Vec<TaskVerification>, ControlError> {
+        self.task_ids()?
+            .into_iter()
+            .map(|task_id| self.verify_task(task_id))
+            .collect()
+    }
+
     pub fn list(&self) -> Result<Vec<TaskSummary>, ControlError> {
+        self.task_ids()?
+            .into_iter()
+            .map(|id| self.load(id).map(|task| TaskSummary::from(&task)))
+            .collect()
+    }
+
+    fn task_ids(&self) -> Result<Vec<TaskId>, ControlError> {
         let mut ids = Vec::new();
         for entry in fs::read_dir(&self.tasks).map_err(|source| io_error(&self.tasks, source))? {
             let entry = entry.map_err(|source| io_error(&self.tasks, source))?;
@@ -170,9 +380,7 @@ impl ControlStore {
             }
         }
         ids.sort_unstable();
-        ids.into_iter()
-            .map(|id| self.load(id).map(|task| TaskSummary::from(&task)))
-            .collect()
+        Ok(ids)
     }
 
     pub fn resolve_approval(
@@ -200,6 +408,14 @@ impl ControlStore {
                 valid_for,
             )?;
             self.authority.verify(&approval)?;
+            state.queue_audit(AuditEvent::ApprovalResolved {
+                task_id,
+                approved: decision == ApprovalDecision::Approved,
+                approver: approval.approver.clone(),
+                request_digest: approval.request_digest.clone(),
+                expires_at: (decision == ApprovalDecision::Approved).then_some(approval.expires_at),
+                reason: Some(approval.reason.clone()),
+            });
             state.approval = Some(approval);
             match decision {
                 ApprovalDecision::Approved => {
@@ -213,7 +429,11 @@ impl ControlStore {
         })
     }
 
-    pub fn acquire_execution(&self, task_id: TaskId) -> Result<ExecutionLease, ControlError> {
+    pub fn acquire_execution(
+        &self,
+        task_id: TaskId,
+        selection: &BackendSelectionAudit,
+    ) -> Result<ExecutionLease, ControlError> {
         let task_dir = self.require_task_dir(task_id)?;
         let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
         let mut task = self.load_unlocked(task_id)?;
@@ -253,10 +473,23 @@ impl ControlStore {
         let lease = ExecutionLease {
             lease_id: Uuid::new_v4().to_string(),
             holder_pid: std::process::id(),
+            holder_process_identity: process_identity(std::process::id()),
             worker_process_group: None,
+            worker_process_identity: None,
             acquired_at: now,
             heartbeat_at: now,
         };
+        task.state.queue_audit(AuditEvent::BackendSelected {
+            task_id,
+            backend: selection.backend.clone(),
+            plan_digest: selection.plan_digest.clone(),
+            security_level: selection.security_level.clone(),
+        });
+        task.state.queue_audit(AuditEvent::ExecutionLeaseAcquired {
+            task_id,
+            lease_id: lease.lease_id.clone(),
+            holder_pid: lease.holder_pid,
+        });
         task.state.lease = Some(lease.clone());
         task.state
             .transition(TaskStatus::Running, "executor", "execution lease acquired")?;
@@ -288,7 +521,10 @@ impl ControlStore {
                     )));
                 }
                 Some(_) => {}
-                None => lease.worker_process_group = Some(process_group),
+                None => {
+                    lease.worker_process_group = Some(process_group);
+                    lease.worker_process_identity = process_identity(process_group);
+                }
             }
             state.updated_at = Utc::now();
             Ok(())
@@ -373,6 +609,11 @@ impl ControlStore {
                 requested_by: requested_by.trim().into(),
                 reason: reason.trim().into(),
             });
+            state.queue_audit(AuditEvent::CancellationRequested {
+                task_id,
+                requested_by: requested_by.trim().into(),
+                reason: reason.trim().into(),
+            });
             if state.status == TaskStatus::Running {
                 note_state(
                     state,
@@ -402,16 +643,24 @@ impl ControlStore {
         lease_id: &str,
         stdout: &[u8],
         stderr: &[u8],
-    ) -> Result<(PathBuf, PathBuf), ControlError> {
+    ) -> Result<ArtifactManifest, ControlError> {
         let task_dir = self.require_task_dir(task_id)?;
         let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
-        let task = self.load_unlocked(task_id)?;
+        let mut task = self.load_unlocked(task_id)?;
         verify_lease(&task.state, task_id, lease_id)?;
         let stdout_path = task_dir.join(STDOUT_FILE);
         let stderr_path = task_dir.join(STDERR_FILE);
         atomic_write(&stdout_path, stdout)?;
         atomic_write(&stderr_path, stderr)?;
-        Ok((stdout_path, stderr_path))
+        let manifest = ArtifactManifest {
+            recorded_at: Utc::now(),
+            stdout: artifact_descriptor(stdout_path, stdout),
+            stderr: artifact_descriptor(stderr_path, stderr),
+        };
+        task.state.artifacts = Some(manifest.clone());
+        task.state.verify_for(&task.request)?;
+        self.save_state(&task.state)?;
+        Ok(manifest)
     }
 
     pub fn finish_execution(
@@ -422,11 +671,25 @@ impl ControlStore {
     ) -> Result<PersistedTask, ControlError> {
         self.update(task_id, |_request, state| {
             verify_lease(state, task_id, lease_id)?;
+            let artifacts = state.artifacts.as_ref().ok_or_else(|| {
+                ControlError::Integrity("execution cannot finish without artifact manifest".into())
+            })?;
+            verify_outcome_artifacts(&outcome, artifacts)?;
             let next = match outcome.termination {
                 TerminationReason::Exit(0) => TaskStatus::Completed,
                 TerminationReason::Cancelled => TaskStatus::Cancelled,
                 _ => TaskStatus::Failed,
             };
+            state.queue_audit(AuditEvent::TaskFinished {
+                task_id,
+                exit_code: outcome.exit_code,
+                termination: outcome.termination.clone(),
+                stdout_bytes: outcome.stdout_bytes,
+                stderr_bytes: outcome.stderr_bytes,
+                stdout_sha256: outcome.stdout_sha256.clone(),
+                stderr_sha256: outcome.stderr_sha256.clone(),
+                output_truncated: outcome.output_truncated,
+            });
             state.outcome = Some(outcome);
             state.lease = None;
             state.transition(next, "executor", "execution finished")?;
@@ -438,10 +701,16 @@ impl ControlStore {
         &self,
         task_id: TaskId,
         lease_id: &str,
+        stage: &str,
         error: &str,
     ) -> Result<PersistedTask, ControlError> {
         self.update(task_id, |_request, state| {
             verify_lease(state, task_id, lease_id)?;
+            state.queue_audit(AuditEvent::TaskFailed {
+                task_id,
+                stage: stage.to_owned(),
+                error: error.to_owned(),
+            });
             state.last_error = Some(error.to_owned());
             state.lease = None;
             state.transition(TaskStatus::Failed, "executor", "execution failed")?;
@@ -470,7 +739,11 @@ impl ControlStore {
                 .as_ref()
                 .ok_or(ControlError::LeaseMismatch(task_id))?
                 .holder_pid;
-            if process_is_alive(holder_pid) {
+            let holder_identity = state
+                .lease
+                .as_ref()
+                .and_then(|lease| lease.holder_process_identity.as_deref());
+            if process_is_alive(holder_pid, holder_identity) {
                 return Err(ControlError::LeaseStillActive {
                     task_id,
                     holder_pid,
@@ -481,13 +754,29 @@ impl ControlStore {
                 .as_ref()
                 .and_then(|lease| lease.worker_process_group)
             {
-                if process_group_is_alive(process_group) {
+                let worker_identity = state
+                    .lease
+                    .as_ref()
+                    .and_then(|lease| lease.worker_process_identity.as_deref());
+                if process_group_is_alive(process_group, worker_identity) {
                     return Err(ControlError::WorkerStillActive {
                         task_id,
                         process_group,
                     });
                 }
             }
+            let previous_lease_id = state
+                .lease
+                .as_ref()
+                .ok_or(ControlError::LeaseMismatch(task_id))?
+                .lease_id
+                .clone();
+            state.queue_audit(AuditEvent::ExecutionRecovered {
+                task_id,
+                previous_lease_id,
+                recovered_by: actor.to_owned(),
+                reason: reason.to_owned(),
+            });
             state.last_error = Some(format!("recovered abandoned lease: {reason}"));
             state.lease = None;
             state.transition(TaskStatus::Failed, actor, reason)?;
@@ -547,6 +836,18 @@ impl ControlStore {
         if let Some(approval) = &task.state.approval {
             self.verify_approval_binding(&task.request, approval)?;
         }
+        if let Some(manifest) = &task.state.artifacts {
+            verify_artifact_manifest(&directory, manifest)?;
+            if let Some(outcome) = &task.state.outcome {
+                verify_outcome_artifacts(outcome, manifest)?;
+            }
+        } else if task.state.outcome.is_some()
+            && task.state.schema_version == CONTROL_SCHEMA_VERSION
+        {
+            return Err(ControlError::Integrity(
+                "completed task has no artifact manifest".into(),
+            ));
+        }
         Ok(task)
     }
 
@@ -584,6 +885,147 @@ impl ControlStore {
     }
 }
 
+fn verify_audit_entries(
+    expected_entries: &[crate::DurableAuditEntry],
+    records: &[AuditRecord],
+) -> Result<(), ControlError> {
+    let records_by_id: std::collections::BTreeMap<&str, _> = records
+        .iter()
+        .filter(|record| !record.event_id.is_empty())
+        .map(|record| (record.event_id.as_str(), record))
+        .collect();
+    for expected in expected_entries {
+        if expected.delivered_at.is_none() {
+            continue;
+        }
+        let record = records_by_id
+            .get(expected.event_id.as_str())
+            .copied()
+            .ok_or_else(|| {
+                ControlError::Integrity(format!(
+                    "audit log is missing durable event {}",
+                    expected.event_id
+                ))
+            })?;
+        if record.event != expected.event
+            || Some(record.seq) != expected.record_sequence
+            || Some(record.hash.as_str()) != expected.record_hash.as_deref()
+        {
+            return Err(ControlError::Integrity(format!(
+                "audit record {} does not match durable task state",
+                expected.event_id
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn artifact_descriptor(path: PathBuf, bytes: &[u8]) -> ArtifactDescriptor {
+    ArtifactDescriptor {
+        path,
+        bytes: u64::try_from(bytes.len()).unwrap_or(u64::MAX),
+        sha256: hex_encode(&Sha256::digest(bytes)),
+    }
+}
+
+fn verify_artifact_manifest(
+    task_directory: &Path,
+    manifest: &ArtifactManifest,
+) -> Result<(), ControlError> {
+    for (name, descriptor, expected_path) in [
+        ("stdout", &manifest.stdout, task_directory.join(STDOUT_FILE)),
+        ("stderr", &manifest.stderr, task_directory.join(STDERR_FILE)),
+    ] {
+        if descriptor.path != expected_path {
+            return Err(ControlError::Integrity(format!(
+                "{name} artifact path is not bound to its task directory"
+            )));
+        }
+        let mut options = OpenOptions::new();
+        options.read(true);
+        configure_no_follow(&mut options);
+        let mut file = options
+            .open(&descriptor.path)
+            .map_err(|source| io_error(&descriptor.path, source))?;
+        let metadata = file
+            .metadata()
+            .map_err(|source| io_error(&descriptor.path, source))?;
+        if !metadata.is_file() || metadata.len() != descriptor.bytes {
+            return Err(ControlError::Integrity(format!(
+                "{name} artifact size does not match its manifest"
+            )));
+        }
+        verify_artifact_permissions(&metadata, name)?;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let read = file
+                .read(&mut buffer)
+                .map_err(|source| io_error(&descriptor.path, source))?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        if hex_encode(&hasher.finalize()) != descriptor.sha256 {
+            return Err(ControlError::Integrity(format!(
+                "{name} artifact digest does not match its manifest"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_outcome_artifacts(
+    outcome: &ExecutionOutcome,
+    manifest: &ArtifactManifest,
+) -> Result<(), ControlError> {
+    if outcome.stdout_path != manifest.stdout.path
+        || outcome.stderr_path != manifest.stderr.path
+        || outcome.stdout_artifact_bytes != manifest.stdout.bytes
+        || outcome.stderr_artifact_bytes != manifest.stderr.bytes
+        || outcome.stdout_artifact_sha256 != manifest.stdout.sha256
+        || outcome.stderr_artifact_sha256 != manifest.stderr.sha256
+        || outcome.stdout_bytes < manifest.stdout.bytes
+        || outcome.stderr_bytes < manifest.stderr.bytes
+        || (!outcome.output_truncated
+            && (outcome.stdout_bytes != manifest.stdout.bytes
+                || outcome.stderr_bytes != manifest.stderr.bytes))
+        || (outcome.output_truncated
+            && outcome.stdout_bytes.saturating_add(outcome.stderr_bytes)
+                <= manifest.stdout.bytes.saturating_add(manifest.stderr.bytes))
+        || !valid_sha256(&outcome.stdout_sha256)
+        || !valid_sha256(&outcome.stderr_sha256)
+    {
+        return Err(ControlError::Integrity(
+            "execution outcome does not match its artifact manifest".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn verify_artifact_permissions(metadata: &fs::Metadata, name: &str) -> Result<(), ControlError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    if metadata.permissions().mode() & 0o777 != 0o600 {
+        return Err(ControlError::Integrity(format!(
+            "{name} artifact permissions are not mode 0600"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn verify_artifact_permissions(_metadata: &fs::Metadata, _name: &str) -> Result<(), ControlError> {
+    Ok(())
+}
+
+fn valid_sha256(value: &str) -> bool {
+    value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
 fn verify_lease(state: &TaskState, task_id: TaskId, lease_id: &str) -> Result<(), ControlError> {
     if state.status != TaskStatus::Running
         || state
@@ -606,43 +1048,68 @@ fn note_state(state: &mut TaskState, actor: &str, detail: String) {
         to: state.status,
         actor: actor.into(),
         detail,
+        audit_event_id: None,
     });
 }
 
 #[cfg(unix)]
-fn process_is_alive(pid: u32) -> bool {
-    let pid = i32::try_from(pid).unwrap_or(i32::MAX);
+fn process_is_alive(pid: u32, expected_identity: Option<&str>) -> bool {
+    let native_pid = i32::try_from(pid).unwrap_or(i32::MAX);
     // SAFETY: signal zero checks existence and permission without sending a signal.
-    let result = unsafe { libc::kill(pid, 0) };
-    if result == 0 {
+    let result = unsafe { libc::kill(native_pid, 0) };
+    let alive = if result == 0 {
         true
     } else {
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    if !alive {
+        return false;
     }
+    expected_identity.is_none_or(|expected| process_identity(pid).as_deref() == Some(expected))
 }
 
 #[cfg(not(unix))]
-const fn process_is_alive(_pid: u32) -> bool {
+const fn process_is_alive(_pid: u32, _expected_identity: Option<&str>) -> bool {
     false
 }
 
 #[cfg(unix)]
-fn process_group_is_alive(process_group: u32) -> bool {
-    let process_group = i32::try_from(process_group).unwrap_or(i32::MAX);
+fn process_group_is_alive(process_group: u32, expected_identity: Option<&str>) -> bool {
+    let native_process_group = i32::try_from(process_group).unwrap_or(i32::MAX);
     // SAFETY: signal zero checks the process group's existence without sending a signal.
-    let result = unsafe { libc::kill(-process_group, 0) };
-    if result == 0 {
+    let result = unsafe { libc::kill(-native_process_group, 0) };
+    let alive = if result == 0 {
         true
     } else {
         std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    };
+    if !alive {
+        return false;
     }
+    expected_identity.is_none_or(|expected| {
+        process_identity(process_group).is_none_or(|current| current == expected)
+    })
 }
 
 #[cfg(not(unix))]
-const fn process_group_is_alive(_process_group: u32) -> bool {
+const fn process_group_is_alive(_process_group: u32, _expected_identity: Option<&str>) -> bool {
     // Fail closed: the portable standard library cannot establish that the
     // recorded worker and its descendants have stopped.
     true
+}
+
+#[cfg(target_os = "linux")]
+fn process_identity(pid: u32) -> Option<String> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let command_end = stat.rfind(')')?;
+    let start_time = stat.get(command_end + 2..)?.split_whitespace().nth(19)?;
+    let boot_id = fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    Some(format!("linux:{}:{start_time}", boot_id.trim()))
+}
+
+#[cfg(not(target_os = "linux"))]
+const fn process_identity(_pid: u32) -> Option<String> {
+    None
 }
 
 #[derive(Debug)]
@@ -848,6 +1315,18 @@ fn io_error(path: &Path, source: std::io::Error) -> ControlError {
     }
 }
 
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    bytes.iter().fold(
+        String::with_capacity(bytes.len() * 2),
+        |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -867,6 +1346,26 @@ mod tests {
     }
 
     fn prepared(workspace: &Path, action: RuleAction) -> PreparedAdmission {
+        prepared_with_requirements(workspace, action, ExecutionRequirements::unsafe_local())
+    }
+
+    fn prepared_with_audit(
+        workspace: &Path,
+        action: RuleAction,
+        audit_path: &Path,
+    ) -> PreparedAdmission {
+        prepared_with_requirements(
+            workspace,
+            action,
+            ExecutionRequirements::unsafe_local().with_evidence_paths(audit_path, None),
+        )
+    }
+
+    fn prepared_with_requirements(
+        workspace: &Path,
+        action: RuleAction,
+        requirements: ExecutionRequirements,
+    ) -> PreparedAdmission {
         let capability = "fs.read:/workspace/**".parse().unwrap();
         let policy = Policy::deny_by_default("test").with_rule(Rule::new(
             "workspace-read",
@@ -878,13 +1377,15 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        PreparedAdmission::prepare_with_requirements(
-            task,
-            policy,
-            workspace,
-            ExecutionRequirements::unsafe_local(),
-        )
-        .unwrap()
+        PreparedAdmission::prepare_with_requirements(task, policy, workspace, requirements).unwrap()
+    }
+
+    fn selection() -> BackendSelectionAudit {
+        BackendSelectionAudit {
+            backend: "unsafe-local-process".into(),
+            plan_digest: "plan".into(),
+            security_level: "unsafe".into(),
+        }
     }
 
     #[test]
@@ -911,16 +1412,16 @@ mod tests {
             )
             .unwrap();
         assert_eq!(approved.state.status, TaskStatus::Ready);
-        let lease = store.acquire_execution(id).unwrap();
+        let lease = store.acquire_execution(id, &selection()).unwrap();
         assert!(store
-            .acquire_execution(id)
+            .acquire_execution(id, &selection())
             .is_err_and(|error| matches!(error, ControlError::LeaseConflict(_))));
         #[cfg(unix)]
         assert!(matches!(
             store.recover_execution(id, "operator", "not actually abandoned"),
             Err(ControlError::LeaseStillActive { .. })
         ));
-        let (stdout_path, stderr_path) = store
+        let artifacts = store
             .persist_artifacts(id, &lease.lease_id, b"ok\n", b"")
             .unwrap();
         let finished = store
@@ -933,11 +1434,15 @@ mod tests {
                     exit_code: Some(0),
                     stdout_bytes: 3,
                     stderr_bytes: 0,
-                    stdout_sha256: "out".into(),
-                    stderr_sha256: "err".into(),
+                    stdout_sha256: "0".repeat(64),
+                    stderr_sha256: "1".repeat(64),
                     output_truncated: false,
-                    stdout_path,
-                    stderr_path,
+                    stdout_path: artifacts.stdout.path.clone(),
+                    stderr_path: artifacts.stderr.path.clone(),
+                    stdout_artifact_bytes: artifacts.stdout.bytes,
+                    stderr_artifact_bytes: artifacts.stderr.bytes,
+                    stdout_artifact_sha256: artifacts.stdout.sha256.clone(),
+                    stderr_artifact_sha256: artifacts.stderr.sha256.clone(),
                     started_at: Utc::now(),
                     finished_at: Utc::now(),
                 },
@@ -966,7 +1471,7 @@ mod tests {
                 TimeDelta::minutes(5),
             )
             .unwrap();
-        let lease = store.acquire_execution(id).unwrap();
+        let lease = store.acquire_execution(id, &selection()).unwrap();
         store
             .request_cancellation(id, "operator", "stop now")
             .unwrap();
@@ -1002,6 +1507,166 @@ mod tests {
             store.load(id).unwrap().state.status,
             TaskStatus::AwaitingApproval
         );
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn audit_delivery_resumes_idempotently_after_a_crash_window() {
+        let root = temporary_root("audit-reconcile");
+        let workspace = root.join("workspace");
+        let audit = root.join("audit.jsonl");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = ControlStore::open(root.join("state")).unwrap();
+        let submitted = store
+            .submit(&prepared_with_audit(
+                &workspace,
+                RuleAction::RequireApproval,
+                &audit,
+            ))
+            .unwrap();
+        let id = submitted.request.task.id;
+        assert_eq!(submitted.state.audit_events.len(), 3);
+        assert!(submitted
+            .state
+            .audit_events
+            .iter()
+            .all(|entry| entry.delivered_at.is_none()));
+
+        let first = submitted.state.audit_events.first().unwrap();
+        let append =
+            aghv_audit::append_file_idempotent(&audit, &first.event_id, first.event.clone())
+                .unwrap();
+        assert!(append.appended);
+
+        // This models a crash after the audit append but before task state was
+        // updated to acknowledge delivery.
+        let reconciliation = store.reconcile_audit(id).unwrap();
+        assert_eq!(reconciliation.pending_before, 3);
+        assert_eq!(reconciliation.appended, 2);
+        assert_eq!(reconciliation.already_present, 1);
+        assert_eq!(aghv_audit::verify_file(&audit).unwrap().len(), 3);
+        assert!(store
+            .load(id)
+            .unwrap()
+            .state
+            .audit_events
+            .iter()
+            .all(|entry| entry.delivered_at.is_some()));
+        assert_eq!(store.reconcile_audit(id).unwrap().pending_before, 0);
+        store.verify_task(id).unwrap();
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unavailable_audit_log_leaves_recoverable_intent() {
+        let root = temporary_root("audit-unavailable");
+        let workspace = root.join("workspace");
+        let blocked_parent = root.join("blocked");
+        let audit = blocked_parent.join("audit.jsonl");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(&blocked_parent, b"not a directory").unwrap();
+        let store = ControlStore::open(root.join("state")).unwrap();
+        let submitted = store
+            .submit(&prepared_with_audit(
+                &workspace,
+                RuleAction::RequireApproval,
+                &audit,
+            ))
+            .unwrap();
+        let id = submitted.request.task.id;
+        assert!(store.reconcile_audit(id).is_err());
+        assert!(store
+            .load(id)
+            .unwrap()
+            .state
+            .audit_events
+            .iter()
+            .all(|entry| entry.delivered_at.is_none()));
+
+        fs::remove_file(&blocked_parent).unwrap();
+        fs::create_dir(&blocked_parent).unwrap();
+        assert_eq!(store.reconcile_audit(id).unwrap().appended, 3);
+        store.verify_task(id).unwrap();
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_manifest_detects_same_size_tampering() {
+        let root = temporary_root("artifact-tamper");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let store = ControlStore::open(root.join("state")).unwrap();
+        let task = store
+            .submit(&prepared(&workspace, RuleAction::RequireApproval))
+            .unwrap();
+        let id = task.request.task.id;
+        store
+            .resolve_approval(
+                id,
+                ApprovalDecision::Approved,
+                "operator",
+                "reviewed request",
+                TimeDelta::minutes(5),
+            )
+            .unwrap();
+        let lease = store.acquire_execution(id, &selection()).unwrap();
+        let artifacts = store
+            .persist_artifacts(id, &lease.lease_id, b"ok\n", b"")
+            .unwrap();
+        store
+            .finish_execution(
+                id,
+                &lease.lease_id,
+                ExecutionOutcome {
+                    backend: "unsafe-local-process".into(),
+                    termination: TerminationReason::Exit(0),
+                    exit_code: Some(0),
+                    stdout_bytes: 3,
+                    stderr_bytes: 0,
+                    stdout_sha256: "0".repeat(64),
+                    stderr_sha256: "1".repeat(64),
+                    output_truncated: false,
+                    stdout_path: artifacts.stdout.path.clone(),
+                    stderr_path: artifacts.stderr.path.clone(),
+                    stdout_artifact_bytes: artifacts.stdout.bytes,
+                    stderr_artifact_bytes: artifacts.stderr.bytes,
+                    stdout_artifact_sha256: artifacts.stdout.sha256.clone(),
+                    stderr_artifact_sha256: artifacts.stderr.sha256.clone(),
+                    started_at: Utc::now(),
+                    finished_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        fs::write(&artifacts.stdout.path, b"no\n").unwrap();
+        assert!(matches!(store.load(id), Err(ControlError::Integrity(_))));
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_process_identity_is_stable_for_the_current_process() {
+        let first = process_identity(std::process::id()).unwrap();
+        let second = process_identity(std::process::id()).unwrap();
+        assert_eq!(first, second);
+        assert!(first.starts_with("linux:"));
+        assert!(process_identity(u32::MAX).is_none());
+    }
+
+    #[test]
+    fn legacy_control_state_without_an_outbox_remains_readable() {
+        let root = temporary_root("legacy-state");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let prepared = prepared(&workspace, RuleAction::RequireApproval);
+        let mut request = StoredRequest::from_prepared(&prepared);
+        request.schema_version = 1;
+        let mut state = TaskState::new(&request);
+        state.schema_version = 1;
+        state.audit_events.clear();
+        for transition in &mut state.history {
+            transition.audit_event_id = None;
+        }
+        PersistedTask { request, state }.verify().unwrap();
         let _ignored = fs::remove_dir_all(root);
     }
 }

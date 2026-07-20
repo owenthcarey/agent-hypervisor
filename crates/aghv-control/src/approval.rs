@@ -83,7 +83,7 @@ impl LocalApprovalAuthority {
     }
 
     pub fn verify(&self, envelope: &ApprovalEnvelope) -> Result<(), ControlError> {
-        if envelope.schema_version != CONTROL_SCHEMA_VERSION {
+        if !matches!(envelope.schema_version, 1 | CONTROL_SCHEMA_VERSION) {
             return Err(ControlError::UnsupportedSchema(envelope.schema_version));
         }
         if envelope.authority != self.authority {

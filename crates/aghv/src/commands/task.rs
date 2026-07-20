@@ -3,9 +3,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use aghv_audit::{append_file, append_file_many, AuditEvent, FileAuditLog};
+use aghv_audit::{append_file, AuditEvent, FileAuditLog};
 use aghv_control::{
-    ApprovalDecision, ControlError, ControlStore, ExecutionLease, ExecutionOutcome, PersistedTask,
+    ApprovalDecision, BackendSelectionAudit, ControlError, ControlStore, ExecutionLease,
+    ExecutionOutcome, PersistedTask,
 };
 use aghv_core::{TaskId, TaskStatus};
 use aghv_executor::{ExecutionPlan, PreparedAdmission};
@@ -54,6 +55,8 @@ enum TaskCommand {
     Cancel(CancelArgs),
     /// Mark a lease abandoned after its executor crashed.
     Recover(RecoverArgs),
+    /// Reconcile audit delivery and verify requests, state, events, and artifacts.
+    Verify(VerifyArgs),
 }
 
 #[derive(Debug, Args)]
@@ -139,6 +142,12 @@ struct RecoverArgs {
     yes: bool,
 }
 
+#[derive(Debug, Args)]
+struct VerifyArgs {
+    /// Verify one task; all tasks are verified when omitted.
+    task_id: Option<TaskId>,
+}
+
 pub fn task(args: &TaskCommandArgs) -> Result<()> {
     let state_path = control_path(args.state_dir.as_deref())?;
     let store = ControlStore::open(&state_path)
@@ -163,6 +172,7 @@ pub fn task(args: &TaskCommandArgs) -> Result<()> {
         TaskCommand::Execute(command) => execute(&store, &resolve_audit()?, command),
         TaskCommand::Cancel(command) => cancel(&store, &resolve_audit()?, command),
         TaskCommand::Recover(command) => recover(&store, &resolve_audit()?, command),
+        TaskCommand::Verify(command) => verify(&store, command),
     }
 }
 
@@ -182,26 +192,28 @@ fn submit(store: &ControlStore, audit_path: &Path, args: &SubmitArgs) -> Result<
     ensure_audit_ready(audit_path)?;
     let backend_support = preflight(&prepared, args.backend)?;
     let persisted = store.submit(&prepared)?;
-    append_file_many(
-        audit_path,
-        submission_events(&persisted, &prepared.evaluation().decision),
-    )?;
+    let task_id = persisted.request.task.id;
+    let audit_reconciliation = store.reconcile_audit(task_id)?;
+    let persisted = store.load(task_id)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "task": persisted,
             "backend_support": backend_support,
+            "audit_reconciliation": audit_reconciliation,
         }))?
     );
     Ok(())
 }
 
 fn list(store: &ControlStore) -> Result<()> {
+    store.reconcile_all_audits()?;
     println!("{}", serde_json::to_string_pretty(&store.list()?)?);
     Ok(())
 }
 
 fn show(store: &ControlStore, task_id: TaskId) -> Result<()> {
+    store.reconcile_audit(task_id)?;
     let task = store.load(task_id)?;
     println!("{}", serde_json::to_string_pretty(&task)?);
     Ok(())
@@ -219,47 +231,34 @@ fn resolve(
     if !(1..=86_400).contains(&args.valid_for_secs) {
         bail!("--valid-for-secs must be between 1 and 86400");
     }
+    store.reconcile_audit(args.task_id)?;
     let before = store.load(args.task_id)?;
     enforce_bound_evidence(&before, store.root(), audit_path)?;
     ensure_audit_ready(audit_path)?;
-    let task = store.resolve_approval(
+    store.resolve_approval(
         args.task_id,
         decision,
         &args.approver,
         &args.reason,
         TimeDelta::seconds(args.valid_for_secs),
     )?;
-    let approval = task
-        .state
-        .approval
-        .as_ref()
-        .context("resolved task has no approval envelope")?;
-    append_file_many(
-        audit_path,
-        [
-            AuditEvent::ApprovalResolved {
-                task_id: args.task_id,
-                approved: decision == ApprovalDecision::Approved,
-                approver: approval.approver.clone(),
-                request_digest: approval.request_digest.clone(),
-                expires_at: (decision == ApprovalDecision::Approved).then_some(approval.expires_at),
-                reason: Some(approval.reason.clone()),
-            },
-            status_event(
-                args.task_id,
-                before.state.status,
-                task.state.status,
-                &args.reason,
-            ),
-        ],
-    )?;
+    store.reconcile_audit(args.task_id)?;
+    let task = store.load(args.task_id)?;
     println!("{}", serde_json::to_string_pretty(&task)?);
     Ok(())
 }
 
 fn execute(store: &ControlStore, audit_path: &Path, args: &ExecuteArgs) -> Result<()> {
+    store.reconcile_audit(args.task_id)?;
     wait_until_ready(store, args)?;
-    let task = store.ensure_ready(args.task_id)?;
+    store.reconcile_audit(args.task_id)?;
+    let task = match store.ensure_ready(args.task_id) {
+        Ok(task) => task,
+        Err(error) => {
+            let _reconciliation = store.reconcile_audit(args.task_id);
+            return Err(error.into());
+        }
+    };
     enforce_bound_evidence(&task, store.root(), audit_path)?;
     ensure_audit_ready(audit_path)?;
     reject_mutable_evidence_paths(store.root(), audit_path, task.request.workspace())?;
@@ -297,44 +296,29 @@ fn execute(store: &ControlStore, audit_path: &Path, args: &ExecuteArgs) -> Resul
         );
     }
 
-    let lease = store.acquire_execution(args.task_id)?;
-    if let Err(audit_error) = append_file_many(
-        audit_path,
-        [
-            AuditEvent::BackendSelected {
-                task_id: args.task_id,
-                backend: backend.backend_name().into(),
-                plan_digest: plan.plan_digest().into(),
-                security_level: security_level(&support).into(),
-            },
-            AuditEvent::ExecutionLeaseAcquired {
-                task_id: args.task_id,
-                lease_id: lease.lease_id.clone(),
-                holder_pid: lease.holder_pid,
-            },
-            status_event(
-                args.task_id,
-                TaskStatus::Ready,
-                TaskStatus::Running,
-                "execution lease acquired",
-            ),
-        ],
-    ) {
+    let selection = BackendSelectionAudit {
+        backend: backend.backend_name().into(),
+        plan_digest: plan.plan_digest().into(),
+        security_level: security_level(&support).into(),
+    };
+    let lease = store.acquire_execution(args.task_id, &selection)?;
+    if let Err(audit_error) = store.reconcile_audit(args.task_id) {
         store
             .fail_execution(
                 args.task_id,
                 &lease.lease_id,
+                "audit",
                 &format!("failed to audit acquired execution lease: {audit_error}"),
             )
             .context("release execution lease after audit failure")?;
+        let _reconciliation = store.reconcile_audit(args.task_id);
         return Err(audit_error.into());
     }
-    execute_leased(store, audit_path, args, &plan, backend.as_ref(), &lease)
+    execute_leased(store, args, &plan, backend.as_ref(), &lease)
 }
 
 fn execute_leased(
     store: &ControlStore,
-    audit_path: &Path,
     args: &ExecuteArgs,
     plan: &ExecutionPlan,
     backend: &dyn Sandbox,
@@ -344,27 +328,17 @@ fn execute_leased(
     let report = match backend.execute_controlled(plan, &control) {
         Ok(report) => report,
         Err(error) => {
-            let failed = store.fail_execution(args.task_id, &lease.lease_id, &error.to_string())?;
-            append_file_many(
-                audit_path,
-                [
-                    AuditEvent::TaskFailed {
-                        task_id: args.task_id,
-                        stage: "execution".into(),
-                        error: error.to_string(),
-                    },
-                    status_event(
-                        args.task_id,
-                        TaskStatus::Running,
-                        failed.state.status,
-                        "sandbox execution error",
-                    ),
-                ],
+            store.fail_execution(
+                args.task_id,
+                &lease.lease_id,
+                "execution",
+                &error.to_string(),
             )?;
+            store.reconcile_audit(args.task_id)?;
             return Err(error.into());
         }
     };
-    let (stdout_path, stderr_path) = store.persist_artifacts(
+    let artifacts = store.persist_artifacts(
         args.task_id,
         &lease.lease_id,
         &report.stdout,
@@ -379,33 +353,17 @@ fn execute_leased(
         stdout_sha256: report.stdout_sha256.clone(),
         stderr_sha256: report.stderr_sha256.clone(),
         output_truncated: report.output_truncated,
-        stdout_path,
-        stderr_path,
+        stdout_path: artifacts.stdout.path.clone(),
+        stderr_path: artifacts.stderr.path.clone(),
+        stdout_artifact_bytes: artifacts.stdout.bytes,
+        stderr_artifact_bytes: artifacts.stderr.bytes,
+        stdout_artifact_sha256: artifacts.stdout.sha256.clone(),
+        stderr_artifact_sha256: artifacts.stderr.sha256.clone(),
         started_at: report.started_at,
         finished_at: report.finished_at,
     };
     let finished = store.finish_execution(args.task_id, &lease.lease_id, outcome)?;
-    append_file_many(
-        audit_path,
-        [
-            AuditEvent::TaskFinished {
-                task_id: args.task_id,
-                exit_code: report.exit_code(),
-                termination: report.termination.clone(),
-                stdout_bytes: report.stdout_bytes,
-                stderr_bytes: report.stderr_bytes,
-                stdout_sha256: report.stdout_sha256.clone(),
-                stderr_sha256: report.stderr_sha256.clone(),
-                output_truncated: report.output_truncated,
-            },
-            status_event(
-                args.task_id,
-                TaskStatus::Running,
-                finished.state.status,
-                "execution finished",
-            ),
-        ],
-    )?;
+    store.reconcile_audit(args.task_id)?;
 
     if args.json {
         println!(
@@ -430,24 +388,13 @@ fn execute_leased(
 }
 
 fn cancel(store: &ControlStore, audit_path: &Path, args: &CancelArgs) -> Result<()> {
+    store.reconcile_audit(args.task_id)?;
     let before = store.load(args.task_id)?;
     enforce_bound_evidence(&before, store.root(), audit_path)?;
     ensure_audit_ready(audit_path)?;
-    let task = store.request_cancellation(args.task_id, &args.requested_by, &args.reason)?;
-    let mut events = vec![AuditEvent::CancellationRequested {
-        task_id: args.task_id,
-        requested_by: args.requested_by.clone(),
-        reason: args.reason.clone(),
-    }];
-    if task.state.status != before.state.status {
-        events.push(status_event(
-            args.task_id,
-            before.state.status,
-            task.state.status,
-            &args.reason,
-        ));
-    }
-    append_file_many(audit_path, events)?;
+    store.request_cancellation(args.task_id, &args.requested_by, &args.reason)?;
+    store.reconcile_audit(args.task_id)?;
+    let task = store.load(args.task_id)?;
     println!("{}", serde_json::to_string_pretty(&task)?);
     Ok(())
 }
@@ -456,34 +403,31 @@ fn recover(store: &ControlStore, audit_path: &Path, args: &RecoverArgs) -> Resul
     if !args.yes {
         bail!("recover requires --yes and marks the task failed without retrying it");
     }
+    store.reconcile_audit(args.task_id)?;
     let before = store.load(args.task_id)?;
     enforce_bound_evidence(&before, store.root(), audit_path)?;
     ensure_audit_ready(audit_path)?;
-    let lease = before
+    before
         .state
         .lease
         .as_ref()
-        .context("task does not have an execution lease")?
-        .clone();
-    let task = recover_abandoned_execution(store, args)?;
-    append_file_many(
-        audit_path,
-        [
-            AuditEvent::ExecutionRecovered {
-                task_id: args.task_id,
-                previous_lease_id: lease.lease_id,
-                recovered_by: args.recovered_by.clone(),
-                reason: args.reason.clone(),
-            },
-            status_event(
-                args.task_id,
-                before.state.status,
-                task.state.status,
-                &args.reason,
-            ),
-        ],
-    )?;
+        .context("task does not have an execution lease")?;
+    recover_abandoned_execution(store, args)?;
+    store.reconcile_audit(args.task_id)?;
+    let task = store.load(args.task_id)?;
     println!("{}", serde_json::to_string_pretty(&task)?);
+    Ok(())
+}
+
+fn verify(store: &ControlStore, args: &VerifyArgs) -> Result<()> {
+    if let Some(task_id) = args.task_id {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&store.verify_task(task_id)?)?
+        );
+    } else {
+        println!("{}", serde_json::to_string_pretty(&store.verify_all()?)?);
+    }
     Ok(())
 }
 
@@ -592,50 +536,6 @@ fn backend_choice(task: &PersistedTask) -> BackendChoice {
     match task.request.requirements.backend {
         aghv_executor::BackendClass::SecureLocal => BackendChoice::Secure,
         aghv_executor::BackendClass::UnsafeLocal => BackendChoice::UnsafeLocal,
-    }
-}
-
-fn submission_events(task: &PersistedTask, decision: &Decision) -> Vec<AuditEvent> {
-    vec![
-        AuditEvent::TaskSubmitted {
-            task_id: task.request.task.id,
-            description: task.request.task.description.clone(),
-            task_digest: task.request.task_digest.clone(),
-            request_digest: task.request.request_digest.clone(),
-            command: task.request.task.command.clone(),
-            workspace: task.request.workspace.display().to_string(),
-            capabilities: task.request.task.capabilities.iter().cloned().collect(),
-            limits: task.request.task.limits.clone(),
-            execution_requirements: Some(task.request.requirements.clone()),
-        },
-        AuditEvent::PolicyDecision {
-            task_id: task.request.task.id,
-            policy: task.request.policy.name.clone(),
-            policy_digest: task.request.policy_digest.clone(),
-            evaluation: task.request.evaluation.clone(),
-        },
-        status_event(
-            task.request.task.id,
-            TaskStatus::Pending,
-            task.state.status,
-            match decision {
-                Decision::Deny { .. } => "policy denied persisted task",
-                Decision::RequireApproval { .. } => "persisted task awaits policy approval",
-                Decision::Allow { .. } if task.request.operator_approval_required => {
-                    "persisted unsafe task awaits operator approval"
-                }
-                Decision::Allow { .. } => "persisted task is ready",
-            },
-        ),
-    ]
-}
-
-fn status_event(task_id: TaskId, from: TaskStatus, to: TaskStatus, detail: &str) -> AuditEvent {
-    AuditEvent::TaskStatusChanged {
-        task_id,
-        from,
-        to,
-        detail: detail.into(),
     }
 }
 

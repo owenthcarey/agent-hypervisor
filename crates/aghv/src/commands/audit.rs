@@ -1,11 +1,13 @@
 use std::path::PathBuf;
 
 use aghv_audit::verify_file;
+use aghv_control::ControlStore;
 use aghv_core::TaskId;
 use anyhow::{bail, Result};
 use clap::{Args, Subcommand};
+use serde_json::json;
 
-use super::audit_path;
+use super::{audit_path, control_path};
 
 #[derive(Debug, Args)]
 pub struct AuditArgs {
@@ -19,6 +21,8 @@ enum AuditCommand {
     Verify(AuditFileArgs),
     /// Print verified audit records as JSON.
     Show(AuditShowArgs),
+    /// Deliver pending durable events and cross-check task state and artifacts.
+    Reconcile(AuditReconcileArgs),
 }
 
 #[derive(Debug, Args)]
@@ -33,6 +37,13 @@ struct AuditShowArgs {
     audit_log: Option<PathBuf>,
     #[arg(long)]
     task: Option<TaskId>,
+}
+
+#[derive(Debug, Args)]
+struct AuditReconcileArgs {
+    /// Durable control-plane directory.
+    #[arg(long)]
+    state_dir: Option<PathBuf>,
 }
 
 pub fn audit(args: &AuditArgs) -> Result<()> {
@@ -51,31 +62,27 @@ pub fn audit(args: &AuditArgs) -> Result<()> {
                 bail!("audit log {} does not exist", path.display());
             }
             let records = verify_file(&path)?;
-            for record in records.iter().filter(|record| {
-                args.task
-                    .is_none_or(|task| event_task_id(&record.event) == task)
-            }) {
+            for record in records
+                .iter()
+                .filter(|record| args.task.is_none_or(|task| record.event.task_id() == task))
+            {
                 println!("{}", serde_json::to_string(record)?);
             }
         }
+        AuditCommand::Reconcile(args) => {
+            let state_path = control_path(args.state_dir.as_deref())?;
+            let store = ControlStore::open(&state_path)?;
+            let reconciliation = store.reconcile_all_audits()?;
+            let verification = store.verify_all()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&json!({
+                    "state_dir": state_path,
+                    "reconciliation": reconciliation,
+                    "verification": verification,
+                }))?
+            );
+        }
     }
     Ok(())
-}
-
-fn event_task_id(event: &aghv_audit::AuditEvent) -> TaskId {
-    use aghv_audit::AuditEvent;
-    match event {
-        AuditEvent::TaskSubmitted { task_id, .. }
-        | AuditEvent::PolicyDecision { task_id, .. }
-        | AuditEvent::TaskStatusChanged { task_id, .. }
-        | AuditEvent::ApprovalResolved { task_id, .. }
-        | AuditEvent::BackendSelected { task_id, .. }
-        | AuditEvent::BackendRejected { task_id, .. }
-        | AuditEvent::ExecutionLeaseAcquired { task_id, .. }
-        | AuditEvent::CancellationRequested { task_id, .. }
-        | AuditEvent::ExecutionRecovered { task_id, .. }
-        | AuditEvent::TaskFinished { task_id, .. }
-        | AuditEvent::TaskFailed { task_id, .. }
-        | AuditEvent::Snapshot { task_id, .. } => *task_id,
-    }
 }

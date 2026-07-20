@@ -8,6 +8,7 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+aghv-audit = { workspace = true }
 aghv-core = { workspace = true }
 aghv-executor = { workspace = true }
 aghv-policy = { workspace = true }
