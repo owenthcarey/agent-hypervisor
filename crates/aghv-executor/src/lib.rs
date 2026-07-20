@@ -14,6 +14,90 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
+/// Backend class and security properties that admission and approval bind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BackendClass {
+    SecureLocal,
+    UnsafeLocal,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MinimumSecurity {
+    KernelEnforced,
+    ExplicitlyUnsafe,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    Direct,
+}
+
+/// Immutable execution properties included in the request digest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExecutionRequirements {
+    pub backend: BackendClass,
+    pub minimum_security: MinimumSecurity,
+    pub workspace_mode: WorkspaceMode,
+    pub audit_log: Option<PathBuf>,
+    pub control_store: Option<PathBuf>,
+}
+
+impl ExecutionRequirements {
+    pub const fn secure_local() -> Self {
+        Self {
+            backend: BackendClass::SecureLocal,
+            minimum_security: MinimumSecurity::KernelEnforced,
+            workspace_mode: WorkspaceMode::Direct,
+            audit_log: None,
+            control_store: None,
+        }
+    }
+
+    pub const fn unsafe_local() -> Self {
+        Self {
+            backend: BackendClass::UnsafeLocal,
+            minimum_security: MinimumSecurity::ExplicitlyUnsafe,
+            workspace_mode: WorkspaceMode::Direct,
+            audit_log: None,
+            control_store: None,
+        }
+    }
+
+    pub fn with_evidence_paths(
+        mut self,
+        audit_log: impl Into<PathBuf>,
+        control_store: Option<PathBuf>,
+    ) -> Self {
+        self.audit_log = Some(audit_log.into());
+        self.control_store = control_store;
+        self
+    }
+
+    fn validate(&self) -> Result<(), AdmissionError> {
+        let compatible = matches!(
+            (self.backend, self.minimum_security),
+            (BackendClass::SecureLocal, MinimumSecurity::KernelEnforced)
+                | (BackendClass::UnsafeLocal, MinimumSecurity::ExplicitlyUnsafe)
+        );
+        if compatible {
+            Ok(())
+        } else {
+            Err(AdmissionError::InvalidTask(
+                "backend class and minimum security requirement are incompatible".into(),
+            ))
+        }
+    }
+}
+
+impl Default for ExecutionRequirements {
+    fn default() -> Self {
+        Self::secure_local()
+    }
+}
+
 #[derive(Debug, Error)]
 pub enum AdmissionError {
     #[error("invalid task: {0}")]
@@ -29,7 +113,7 @@ pub enum AdmissionError {
     Denied(String),
     #[error("task requires an approval bound to request {request_digest}")]
     ApprovalRequired { request_digest: String },
-    #[error("approval does not match this task, policy, and workspace")]
+    #[error("approval does not match this task, policy, workspace, and execution requirements")]
     ApprovalMismatch,
     #[error("approval expired at {0}")]
     ApprovalExpired(DateTime<Utc>),
@@ -54,6 +138,7 @@ pub struct PreparedAdmission {
     task_digest: String,
     policy_digest: String,
     request_digest: String,
+    requirements: ExecutionRequirements,
 }
 
 impl PreparedAdmission {
@@ -62,9 +147,19 @@ impl PreparedAdmission {
         policy: Policy,
         workspace: &Path,
     ) -> Result<Self, AdmissionError> {
+        Self::prepare_with_requirements(spec, policy, workspace, ExecutionRequirements::default())
+    }
+
+    pub fn prepare_with_requirements(
+        spec: TaskSpec,
+        policy: Policy,
+        workspace: &Path,
+        requirements: ExecutionRequirements,
+    ) -> Result<Self, AdmissionError> {
         spec.validate()
             .map_err(|error| AdmissionError::InvalidTask(error.to_string()))?;
         policy.validate().map_err(AdmissionError::InvalidPolicy)?;
+        requirements.validate()?;
         let workspace =
             fs::canonicalize(workspace).map_err(|source| AdmissionError::Workspace {
                 path: workspace.display().to_string(),
@@ -80,7 +175,8 @@ impl PreparedAdmission {
         let evaluation = PolicyEngine::new(policy.clone()).evaluate_detailed(&spec);
         let task_digest = digest_json(&spec)?;
         let policy_digest = digest_json(&policy)?;
-        let request_digest = digest_json(&(&task_digest, &policy_digest, &workspace))?;
+        let request_digest =
+            digest_json(&(&task_digest, &policy_digest, &workspace, &requirements))?;
         Ok(Self {
             spec,
             policy,
@@ -89,6 +185,7 @@ impl PreparedAdmission {
             task_digest,
             policy_digest,
             request_digest,
+            requirements,
         })
     }
 
@@ -120,6 +217,10 @@ impl PreparedAdmission {
         &self.request_digest
     }
 
+    pub fn requirements(&self) -> &ExecutionRequirements {
+        &self.requirements
+    }
+
     pub fn approve(&self, approver: impl Into<String>) -> ApprovalRecord {
         let approved_at = Utc::now();
         ApprovalRecord {
@@ -131,12 +232,23 @@ impl PreparedAdmission {
     }
 
     pub fn admit(self, approval: Option<ApprovalRecord>) -> Result<ExecutionPlan, AdmissionError> {
-        match &self.evaluation.decision {
-            Decision::Deny { reason } => return Err(AdmissionError::Denied(format!("{reason:?}"))),
-            Decision::RequireApproval { .. } => match &approval {
+        let approval_required =
+            matches!(self.evaluation.decision, Decision::RequireApproval { .. })
+                || self.requirements.backend == BackendClass::UnsafeLocal;
+        if let Decision::Deny { reason } = &self.evaluation.decision {
+            return Err(AdmissionError::Denied(format!("{reason:?}")));
+        }
+        if approval_required {
+            match &approval {
                 Some(record) if record.request_digest == self.request_digest => {
-                    if record.expires_at < Utc::now() {
+                    if record.expires_at <= Utc::now() {
                         return Err(AdmissionError::ApprovalExpired(record.expires_at));
+                    }
+                    if record.approver.trim().is_empty()
+                        || record.expires_at <= record.approved_at
+                        || record.approved_at > Utc::now() + chrono::TimeDelta::minutes(5)
+                    {
+                        return Err(AdmissionError::ApprovalMismatch);
                     }
                 }
                 Some(_) => return Err(AdmissionError::ApprovalMismatch),
@@ -145,12 +257,9 @@ impl PreparedAdmission {
                         request_digest: self.request_digest,
                     })
                 }
-            },
-            Decision::Allow { .. } => {
-                if approval.is_some() {
-                    return Err(AdmissionError::ApprovalMismatch);
-                }
             }
+        } else if approval.is_some() {
+            return Err(AdmissionError::ApprovalMismatch);
         }
 
         let granted_capabilities = self.spec.capabilities.clone();
@@ -165,6 +274,7 @@ impl PreparedAdmission {
             plan_digest: String::new(),
             evaluation: self.evaluation,
             approval,
+            requirements: self.requirements,
         };
         plan.plan_digest = digest_json(&plan.digest_material())?;
         Ok(plan)
@@ -183,6 +293,7 @@ pub struct ExecutionPlan {
     plan_digest: String,
     evaluation: PolicyEvaluation,
     approval: Option<ApprovalRecord>,
+    requirements: ExecutionRequirements,
 }
 
 impl ExecutionPlan {
@@ -226,6 +337,10 @@ impl ExecutionPlan {
         self.approval.as_ref()
     }
 
+    pub fn requirements(&self) -> &ExecutionRequirements {
+        &self.requirements
+    }
+
     fn digest_material(
         &self,
     ) -> (
@@ -238,6 +353,7 @@ impl ExecutionPlan {
         &str,
         &PolicyEvaluation,
         &Option<ApprovalRecord>,
+        &ExecutionRequirements,
     ) {
         (
             &self.spec,
@@ -249,6 +365,7 @@ impl ExecutionPlan {
             &self.request_digest,
             &self.evaluation,
             &self.approval,
+            &self.requirements,
         )
     }
 }
@@ -339,5 +456,30 @@ mod tests {
             prepared.admit(Some(approval)),
             Err(AdmissionError::ApprovalExpired(_))
         ));
+    }
+
+    #[test]
+    fn backend_requirements_are_digest_bound_and_unsafe_requires_approval() {
+        let secure = PreparedAdmission::prepare_with_requirements(
+            spec(),
+            policy(RuleAction::Allow),
+            &env::temp_dir(),
+            ExecutionRequirements::secure_local(),
+        )
+        .unwrap();
+        let unsafe_request = PreparedAdmission::prepare_with_requirements(
+            secure.task().clone(),
+            secure.policy().clone(),
+            &env::temp_dir(),
+            ExecutionRequirements::unsafe_local(),
+        )
+        .unwrap();
+        assert_ne!(secure.request_digest(), unsafe_request.request_digest());
+        assert!(matches!(
+            unsafe_request.clone().admit(None),
+            Err(AdmissionError::ApprovalRequired { .. })
+        ));
+        let approval = unsafe_request.approve("operator");
+        assert!(unsafe_request.admit(Some(approval)).is_ok());
     }
 }

@@ -7,12 +7,15 @@ name = "aghv"
 version = "0.1.0"
 dependencies = [
  "aghv-audit",
+ "aghv-control",
  "aghv-core",
  "aghv-executor",
  "aghv-policy",
  "aghv-sandbox",
  "anyhow",
+ "chrono",
  "clap",
+ "libc",
  "serde_json",
  "tracing",
  "tracing-subscriber",
@@ -23,6 +26,7 @@ name = "aghv-audit"
 version = "0.1.0"
 dependencies = [
  "aghv-core",
+ "aghv-executor",
  "aghv-policy",
  "chrono",
  "libc",
@@ -30,6 +34,22 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+]
+
+[[package]]
+name = "aghv-control"
+version = "0.1.0"
+dependencies = [
+ "aghv-core",
+ "aghv-executor",
+ "aghv-policy",
+ "chrono",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "uuid",
 ]
 
 [[package]]

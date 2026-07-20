@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::time::Duration;
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_aghv")
@@ -15,6 +16,46 @@ fn temporary_directory(name: &str) -> PathBuf {
 
 fn run(arguments: &[&str]) -> Output {
     Command::new(binary()).args(arguments).output().unwrap()
+}
+
+fn task_paths(directory: &std::path::Path) -> (PathBuf, PathBuf, PathBuf) {
+    let workspace = directory.join("workspace");
+    fs::create_dir_all(&workspace).unwrap();
+    (
+        workspace,
+        directory.join("state"),
+        directory.join("audit.jsonl"),
+    )
+}
+
+fn submit_unsafe_echo(
+    workspace: &std::path::Path,
+    state: &std::path::Path,
+    audit: &std::path::Path,
+    value: &str,
+) -> serde_json::Value {
+    let output = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--",
+        "echo",
+        value,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -148,6 +189,403 @@ action = "allow"
     let value: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
     assert_eq!(value["evaluation"]["decision"]["verdict"], "allow");
     let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn durable_task_is_approved_and_executed_across_processes() {
+    let directory = temporary_directory("durable-task");
+    let (workspace, state, audit) = task_paths(&directory);
+    let submitted = submit_unsafe_echo(&workspace, &state, &audit, "persisted-output");
+    let task_id = submitted["task"]["request"]["task"]["id"].as_str().unwrap();
+    let request_digest = submitted["task"]["request"]["request_digest"]
+        .as_str()
+        .unwrap();
+    assert_eq!(submitted["task"]["state"]["status"], "awaiting_approval");
+
+    let wrong_audit = directory.join("other-audit.jsonl");
+    let rebound = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        wrong_audit.to_str().unwrap(),
+        "approve",
+        task_id,
+        "--reason",
+        "wrong evidence destination",
+        "--yes",
+    ]);
+    assert!(!rebound.status.success());
+    assert!(String::from_utf8_lossy(&rebound.stderr).contains("evidence paths are bound"));
+
+    let premature = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "execute",
+        task_id,
+        "--allow-unsafe",
+        "--json",
+    ]);
+    assert!(!premature.status.success());
+    assert_eq!(premature.status.code(), Some(21));
+    assert!(
+        String::from_utf8_lossy(&premature.stderr).contains("requires an authenticated approval")
+    );
+
+    let approved = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "approve",
+        task_id,
+        "--approver",
+        "cli-test",
+        "--reason",
+        "exact digest reviewed",
+        "--yes",
+    ]);
+    assert!(approved.status.success());
+    let approved: serde_json::Value = serde_json::from_slice(&approved.stdout).unwrap();
+    assert_eq!(approved["state"]["status"], "ready");
+    assert_eq!(
+        approved["state"]["approval"]["request_digest"],
+        request_digest
+    );
+
+    let missing_acknowledgement = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "execute",
+        task_id,
+        "--json",
+    ]);
+    assert!(!missing_acknowledgement.status.success());
+    assert!(String::from_utf8_lossy(&missing_acknowledgement.stderr)
+        .contains("also requires --allow-unsafe"));
+
+    let executed = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "execute",
+        task_id,
+        "--allow-unsafe",
+        "--json",
+    ]);
+    assert!(
+        executed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+    let executed: serde_json::Value = serde_json::from_slice(&executed.stdout).unwrap();
+    assert_eq!(executed["status"], "completed");
+    let stdout_path = PathBuf::from(executed["outcome"]["stdout_path"].as_str().unwrap());
+    assert_eq!(
+        fs::read_to_string(stdout_path).unwrap(),
+        "persisted-output\n"
+    );
+    assert!(aghv_audit::verify_file(&audit).is_ok());
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn missing_durable_task_uses_the_stable_not_found_exit_code() {
+    let directory = temporary_directory("missing-task");
+    let state = directory.join("state");
+    let output = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "show",
+        "00000000-0000-0000-0000-000000000000",
+    ]);
+    assert_eq!(output.status.code(), Some(20));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn waiting_executor_observes_approval_from_another_process() {
+    let directory = temporary_directory("waiting-approval");
+    let (workspace, state, audit) = task_paths(&directory);
+    let submitted = submit_unsafe_echo(&workspace, &state, &audit, "approved-later");
+    let task_id = submitted["task"]["request"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let child = Command::new(binary())
+        .args([
+            "task",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+            "execute",
+            &task_id,
+            "--wait",
+            "--wait-timeout-secs",
+            "5",
+            "--allow-unsafe",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(150));
+    let approval = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "approve",
+        &task_id,
+        "--reason",
+        "approved while executor waits",
+        "--yes",
+    ]);
+    assert!(approval.status.success());
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(value["status"], "completed");
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+#[cfg(unix)]
+fn running_task_can_be_cancelled_from_another_process() {
+    let directory = temporary_directory("durable-cancel");
+    let (workspace, state, audit) = task_paths(&directory);
+    let submit = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--wall-time-secs",
+        "10",
+        "--",
+        "sh",
+        "-c",
+        "sleep 10",
+    ]);
+    assert!(submit.status.success());
+    let submitted: serde_json::Value = serde_json::from_slice(&submit.stdout).unwrap();
+    let task_id = submitted["task"]["request"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "approve",
+        &task_id,
+        "--reason",
+        "long task reviewed",
+        "--yes",
+    ])
+    .status
+    .success());
+
+    let child = Command::new(binary())
+        .args([
+            "task",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+            "execute",
+            &task_id,
+            "--allow-unsafe",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut running = false;
+    let state_file = state.join("tasks").join(&task_id).join("state.json");
+    for _ in 0..100 {
+        if let Ok(contents) = fs::read(&state_file) {
+            let value: serde_json::Value = serde_json::from_slice(&contents).unwrap();
+            if value["status"] == "running" {
+                running = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(running, "task never acquired its execution lease");
+    let cancelled = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "cancel",
+        &task_id,
+        "--reason",
+        "test cancellation",
+    ]);
+    assert!(cancelled.status.success());
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let shown = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "show",
+        &task_id,
+    ]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(shown["state"]["status"], "cancelled");
+    assert_eq!(
+        shown["state"]["outcome"]["termination"]["kind"],
+        "cancelled"
+    );
+    assert!(aghv_audit::verify_file(&audit).is_ok());
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+#[cfg(unix)]
+fn recovery_terminates_the_abandoned_worker_process_group() {
+    let directory = temporary_directory("durable-recovery");
+    let (workspace, state, audit) = task_paths(&directory);
+    let submit = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--wall-time-secs",
+        "30",
+        "--",
+        "sh",
+        "-c",
+        "sleep 30",
+    ]);
+    assert!(submit.status.success());
+    let submitted: serde_json::Value = serde_json::from_slice(&submit.stdout).unwrap();
+    let task_id = submitted["task"]["request"]["task"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "approve",
+        &task_id,
+        "--reason",
+        "crash recovery test",
+        "--yes",
+    ])
+    .status
+    .success());
+
+    let mut executor = Command::new(binary())
+        .args([
+            "task",
+            "--state-dir",
+            state.to_str().unwrap(),
+            "--audit-log",
+            audit.to_str().unwrap(),
+            "execute",
+            &task_id,
+            "--allow-unsafe",
+            "--json",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let state_file = state.join("tasks").join(&task_id).join("state.json");
+    let mut process_group = None;
+    for _ in 0..100 {
+        if let Ok(contents) = fs::read(&state_file) {
+            let value: serde_json::Value = serde_json::from_slice(&contents).unwrap();
+            process_group = value["lease"]["worker_process_group"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            if value["status"] == "running" && process_group.is_some() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let process_group = process_group.expect("worker process group was not persisted");
+    assert!(process_group_is_alive(process_group));
+
+    executor.kill().unwrap();
+    let _status = executor.wait().unwrap();
+    let recovered = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "recover",
+        &task_id,
+        "--reason",
+        "executor was terminated by the test",
+        "--yes",
+    ]);
+    assert!(
+        recovered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&recovered.stderr)
+    );
+    let recovered: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
+    assert_eq!(recovered["state"]["status"], "failed");
+    assert!(recovered["state"]["lease"].is_null());
+    assert!(!process_group_is_alive(process_group));
+    assert!(aghv_audit::verify_file(&audit).is_ok());
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+fn process_group_is_alive(process_group: u32) -> bool {
+    let process_group = i32::try_from(process_group).unwrap();
+    // SAFETY: signal zero only checks whether the recorded test process group exists.
+    let result = unsafe { libc::kill(-process_group, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
 #[test]

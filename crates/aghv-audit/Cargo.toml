@@ -9,6 +9,7 @@ rust-version.workspace = true
 
 [dependencies]
 aghv-core = { workspace = true }
+aghv-executor = { workspace = true }
 aghv-policy = { workspace = true }
 chrono = { workspace = true }
 libc = { workspace = true }

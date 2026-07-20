@@ -1,6 +1,7 @@
 //! Typed security-relevant events recorded in the durable audit log.
 
 use aghv_core::{Capability, ResourceLimits, TaskId, TaskStatus, TerminationReason};
+use aghv_executor::ExecutionRequirements;
 use aghv_policy::PolicyEvaluation;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -17,6 +18,8 @@ pub enum AuditEvent {
         workspace: String,
         capabilities: Vec<Capability>,
         limits: ResourceLimits,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        execution_requirements: Option<ExecutionRequirements>,
     },
     PolicyDecision {
         task_id: TaskId,
@@ -36,6 +39,8 @@ pub enum AuditEvent {
         approver: String,
         request_digest: String,
         expires_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
     },
     BackendSelected {
         task_id: TaskId,
@@ -47,6 +52,22 @@ pub enum AuditEvent {
         task_id: TaskId,
         backend: String,
         reasons: Vec<String>,
+    },
+    ExecutionLeaseAcquired {
+        task_id: TaskId,
+        lease_id: String,
+        holder_pid: u32,
+    },
+    CancellationRequested {
+        task_id: TaskId,
+        requested_by: String,
+        reason: String,
+    },
+    ExecutionRecovered {
+        task_id: TaskId,
+        previous_lease_id: String,
+        recovered_by: String,
+        reason: String,
     },
     TaskFinished {
         task_id: TaskId,

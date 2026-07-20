@@ -3,6 +3,7 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -189,6 +190,22 @@ impl FileAuditLog {
         })
     }
 
+    /// Wait for a concurrent short-lived writer instead of treating lock
+    /// contention as corruption or storage failure.
+    pub fn open_wait(path: impl Into<PathBuf>, timeout: Duration) -> Result<Self, AuditError> {
+        let path = path.into();
+        let started = Instant::now();
+        loop {
+            match Self::open(path.clone()) {
+                Ok(log) => return Ok(log),
+                Err(error) if lock_contended(&error) && started.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     pub fn append(&mut self, event: AuditEvent) -> Result<&AuditRecord, AuditError> {
         let record = self.log.append(event)?.clone();
         let sequence = record.seq;
@@ -236,6 +253,32 @@ pub fn verify_file(path: &Path) -> Result<Vec<AuditRecord>, AuditError> {
     verify_checkpoint(&checkpoint_path(path), &log)?;
     drop(guard);
     Ok(log.records)
+}
+
+/// Append one event while holding the writer lock only for the durable append.
+/// This is suitable for control-plane commands that coordinate across
+/// processes and must not monopolize the audit log while waiting.
+pub fn append_file(path: &Path, event: AuditEvent) -> Result<AuditRecord, AuditError> {
+    let mut log = FileAuditLog::open_wait(path, Duration::from_secs(5))?;
+    Ok(log.append(event)?.clone())
+}
+
+pub fn append_file_many(
+    path: &Path,
+    events: impl IntoIterator<Item = AuditEvent>,
+) -> Result<Vec<AuditRecord>, AuditError> {
+    let mut log = FileAuditLog::open_wait(path, Duration::from_secs(5))?;
+    events
+        .into_iter()
+        .map(|event| log.append(event).cloned())
+        .collect()
+}
+
+fn lock_contended(error: &AuditError) -> bool {
+    matches!(
+        error,
+        AuditError::Io { source, .. } if source.kind() == std::io::ErrorKind::WouldBlock
+    )
 }
 
 fn load_records(path: &Path) -> Result<AuditLog, AuditError> {
@@ -426,6 +469,7 @@ mod tests {
             workspace: "/workspace".into(),
             capabilities: Vec::new(),
             limits: aghv_core::ResourceLimits::backend_default(),
+            execution_requirements: None,
         }
     }
 
@@ -502,6 +546,21 @@ mod tests {
         ));
         drop(first);
         assert!(FileAuditLog::open(&path).is_ok());
+        let _ignored = fs::remove_file(&path);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn waiting_writer_acquires_lock_after_short_lived_writer_exits() {
+        let path = temporary_path("writer-wait");
+        let first = FileAuditLog::open(&path).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            drop(first);
+        });
+        let second = FileAuditLog::open_wait(&path, Duration::from_secs(1)).unwrap();
+        drop(second);
+        releaser.join().unwrap();
         let _ignored = fs::remove_file(&path);
     }
 

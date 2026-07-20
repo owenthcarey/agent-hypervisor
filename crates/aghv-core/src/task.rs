@@ -46,6 +46,8 @@ pub enum TaskStatus {
     Pending,
     /// Blocked on a human approval gate.
     AwaitingApproval,
+    /// Admitted and approved, but not yet leased by an executor.
+    Ready,
     /// Currently executing in a sandbox.
     Running,
     /// Finished successfully.
@@ -63,16 +65,20 @@ pub enum TerminationReason {
     Exit(i32),
     Signal(i32),
     WallTimeExceeded,
+    Cancelled,
 }
 
 impl TaskStatus {
     /// Whether a transition from `self` to `next` is legal.
     pub fn can_transition_to(self, next: TaskStatus) -> bool {
-        use TaskStatus::{AwaitingApproval, Cancelled, Completed, Failed, Pending, Running};
+        use TaskStatus::{AwaitingApproval, Cancelled, Completed, Failed, Pending, Ready, Running};
         matches!(
             (self, next),
-            (Pending, AwaitingApproval | Running | Failed | Cancelled)
-                | (AwaitingApproval, Running | Failed | Cancelled)
+            (
+                Pending,
+                AwaitingApproval | Ready | Running | Failed | Cancelled
+            ) | (AwaitingApproval, Ready | Running | Failed | Cancelled)
+                | (Ready, AwaitingApproval | Running | Failed | Cancelled)
                 | (Running, Completed | Failed | Cancelled)
         )
     }
@@ -189,6 +195,7 @@ mod tests {
     fn approval_gate_path() {
         let mut t = task();
         t.transition(TaskStatus::AwaitingApproval).unwrap();
+        t.transition(TaskStatus::Ready).unwrap();
         t.transition(TaskStatus::Running).unwrap();
     }
 

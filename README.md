@@ -16,6 +16,11 @@ The project now has an end-to-end local execution plane:
   `no_new_privs`, and a seccomp denylist before executing the task.
 - Admission produces a digest-bound `ExecutionPlan`; sandbox backends do not
   accept raw caller-controlled task specifications.
+- Durable requests bind the backend class, minimum security level, and
+  workspace mode in addition to the task, policy, and workspace.
+- Tasks can be submitted, inspected, approved or rejected in another process,
+  leased for exactly one execution, cancelled, and recovered after an executor
+  crash. Persisted approvals authenticate the exact request and expiry.
 - Unsupported capabilities or hard limits reject the task before process
   creation.
 - Policy decisions, approvals, backend selection, lifecycle transitions, and
@@ -23,6 +28,9 @@ The project now has an end-to-end local execution plane:
   appended to a crash-durable hash-chained JSONL audit log.
 - The old subprocess backend remains available only through both
   `--backend unsafe-local` and `--allow-unsafe`.
+- On Unix, supervision kills remaining process-group descendants when the task
+  leader exits. It also polls durable cancellation requests while maintaining
+  a lease heartbeat.
 
 The secure local backend currently requires Linux, Bubblewrap, Landlock ABI 3
 or newer, and a host policy that permits Bubblewrap to create unprivileged user
@@ -39,6 +47,7 @@ and the capability support matrix.
 | `aghv-core` | Validated capabilities, task specifications and lifecycle, resource limits. |
 | `aghv-policy` | Detailed policy evaluation, approval traits, and versioned TOML policy loading. |
 | `aghv-executor` | Digest-bound admission requests, approvals, and immutable execution plans. |
+| `aghv-control` | Durable requests, authenticated approvals, task state, leases, cancellation, recovery, and output artifacts. |
 | `aghv-sandbox` | Robust process supervision, explicit unsafe backend, and hardened Linux backend. |
 | `aghv-audit` | Typed hash-chain plus crash-durable JSONL storage and head checkpoints. |
 | `aghv-snapshot` | Snapshot domain and in-memory prototype; durable capture/restore is not implemented yet. |
@@ -62,6 +71,9 @@ cargo run -p aghv -- check \
   --grant 'fs.read:/workspace/**' \
   -- head -n 1 /workspace/README.md
 ```
+
+`check` also reports whether the selected backend can enforce the complete
+capability and limit set.
 
 Run it with the secure Linux backend. The audit trail defaults to
 `$XDG_STATE_HOME/aghv/audit.jsonl` or
@@ -91,6 +103,58 @@ The unsafe backend still provides bounded concurrent output capture,
 process-group timeouts, task lifecycle handling, and durable audits, but it
 does not enforce capabilities or OS resource limits.
 
+## Durable task workflow
+
+The one-shot `run` command remains useful for direct execution. For a request
+that must survive restarts or be approved by another process, use the durable
+task commands. The control store defaults to `$XDG_STATE_HOME/aghv/control` or
+`$HOME/.local/state/aghv/control`.
+
+Submit an immutable request:
+
+```bash
+cargo run -p aghv -- task submit \
+  --workspace . \
+  --grant 'fs.read:/workspace/**' \
+  -- head -n 1 /workspace/README.md
+```
+
+The JSON result contains a stable task ID and request digest, initial lifecycle
+state, policy evaluation, execution requirements, and backend support report.
+Operate on that exact request later:
+
+```bash
+cargo run -p aghv -- task show <TASK_ID>
+cargo run -p aghv -- task approve <TASK_ID> \
+  --approver local-operator \
+  --reason 'reviewed exact request' \
+  --yes
+cargo run -p aghv -- task execute <TASK_ID> --json
+cargo run -p aghv -- task list
+```
+
+`task execute --wait` waits for another process to approve or reject the task.
+`task cancel` immediately cancels a waiting task or leaves a durable request
+that the running supervisor observes. Captured stdout and stderr are stored as
+mode-`0600` artifacts beside the task state; `--json` returns their paths and
+digests instead of replaying them.
+
+An unsafe-local request requires `--allow-unsafe` when submitted and again when
+executed. It always enters `awaiting_approval`, even when capability policy
+allows it, and its authenticated approval becomes part of the execution-plan
+digest.
+
+If an executor crashes while holding a lease, inspect the task and use
+`task recover <TASK_ID> --yes`. On Unix, recovery first terminates the recorded
+worker process group, then marks the task failed. It never silently retries
+possibly non-idempotent work. Recovery of a started worker fails closed on
+platforms where process-group liveness and cleanup are unavailable.
+
+Machine-facing commands emit JSON on success. Stable error categories use exit
+codes `10`–`12` for admission, `20`–`24` for durable control state, `30`–`31`
+for sandbox selection or execution, and `40` for audit integrity or storage.
+Command-line syntax errors continue to use Clap's exit code `2`.
+
 ## Policies
 
 Policies are versioned TOML documents. Validate and use the included example:
@@ -116,6 +180,12 @@ network requests, and denies everything else. Approval does not make an
 unsupported backend capability enforceable: approved hostname networking is
 still rejected by the current secure backend.
 
+The local approval authority protects persisted resolutions from modification
+by sandboxed tasks that cannot access the control directory. It is not a
+separate identity boundary against another unsandboxed process running as the
+same operating-system user. Deployments requiring that boundary should put
+approval issuance behind a separately authenticated service or account.
+
 ## Audit integrity
 
 Each JSONL record commits to its sequence, timestamp, typed event, and previous
@@ -124,10 +194,12 @@ atomically replaced in a companion `.head` checkpoint. `aghv audit verify`
 checks record contents, ordering, links, and the checkpoint, including tail
 truncation relative to that checkpoint.
 
-Audit records include command arguments, limits, and canonical workspace paths.
+Audit records include command arguments, limits, execution requirements,
+approval reasons, and canonical workspace paths.
 On Unix, Agent Hypervisor creates and maintains audit files with mode `0600`;
 treat exported audit data as sensitive. Audit paths that resolve inside the
 sandbox workspace are rejected so a task cannot rewrite its own evidence.
+The same exclusion is enforced for the durable control store.
 
 An attacker able to rewrite both the log and its checkpoint can replace both.
 Export or externally anchor checkpoint files when the threat model includes a

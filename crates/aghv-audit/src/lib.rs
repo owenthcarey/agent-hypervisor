@@ -11,4 +11,6 @@ pub mod event;
 pub mod log;
 
 pub use event::AuditEvent;
-pub use log::{verify_file, AuditError, AuditLog, AuditRecord, FileAuditLog};
+pub use log::{
+    append_file, append_file_many, verify_file, AuditError, AuditLog, AuditRecord, FileAuditLog,
+};

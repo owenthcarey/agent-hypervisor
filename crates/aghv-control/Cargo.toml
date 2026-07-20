@@ -1,0 +1,23 @@
+[package]
+name = "aghv-control"
+description = "Durable local task lifecycle and authenticated approvals for Agent Hypervisor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+aghv-core = { workspace = true }
+aghv-executor = { workspace = true }
+aghv-policy = { workspace = true }
+chrono = { workspace = true }
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+
+[lints]
+workspace = true

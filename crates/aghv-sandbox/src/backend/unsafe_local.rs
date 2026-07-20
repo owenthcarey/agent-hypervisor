@@ -2,10 +2,12 @@
 
 use std::process::Command;
 
-use aghv_executor::ExecutionPlan;
+use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity};
 
 use crate::supervisor::supervise;
-use crate::{BackendSupport, ExecutionReport, Sandbox, SandboxError, SecurityLevel};
+use crate::{
+    BackendSupport, ExecutionControl, ExecutionReport, Sandbox, SandboxError, SecurityLevel,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct UnsafeLocalProcessSandbox {
@@ -24,14 +26,21 @@ impl Sandbox for UnsafeLocalProcessSandbox {
         "unsafe-local-process"
     }
 
-    fn support(&self, _plan: &ExecutionPlan) -> BackendSupport {
+    fn support(&self, plan: &ExecutionPlan) -> BackendSupport {
+        let mut plan_rejections = Vec::new();
+        if plan.requirements().backend != BackendClass::UnsafeLocal
+            || plan.requirements().minimum_security != MinimumSecurity::ExplicitlyUnsafe
+        {
+            plan_rejections
+                .push("execution plan is not bound to the explicitly unsafe backend class".into());
+        }
         BackendSupport {
             backend: self.backend_name().into(),
             security_level: SecurityLevel::Unsafe,
             available: self.acknowledged,
             unsupported_capabilities: Vec::new(),
             unsupported_limits: Vec::new(),
-            plan_rejections: Vec::new(),
+            plan_rejections,
             notes: vec![
                 "capabilities and OS resource limits are not enforced".into(),
                 "use only with trusted commands".into(),
@@ -39,7 +48,11 @@ impl Sandbox for UnsafeLocalProcessSandbox {
         }
     }
 
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionReport, SandboxError> {
+    fn execute_controlled(
+        &self,
+        plan: &ExecutionPlan,
+        control: &dyn ExecutionControl,
+    ) -> Result<ExecutionReport, SandboxError> {
         if !self.acknowledged {
             return Err(SandboxError::Unsupported(
                 "unsafe backend was not explicitly acknowledged".into(),
@@ -56,7 +69,7 @@ impl Sandbox for UnsafeLocalProcessSandbox {
             .current_dir(plan.workspace())
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default());
-        supervise(command, plan, self.backend_name())
+        supervise(command, plan, self.backend_name(), control)
     }
 }
 
@@ -65,21 +78,22 @@ mod tests {
     use std::time::Duration;
 
     use aghv_core::{ResourceLimits, TaskSpec};
-    use aghv_executor::PreparedAdmission;
+    use aghv_executor::{ExecutionRequirements, PreparedAdmission};
     use aghv_policy::Policy;
 
     use super::*;
     use crate::TerminationReason;
 
     fn plan(command: Vec<String>, limits: ResourceLimits) -> aghv_executor::ExecutionPlan {
-        PreparedAdmission::prepare(
+        let prepared = PreparedAdmission::prepare_with_requirements(
             TaskSpec::new("supervisor test", command).with_limits(limits),
             Policy::deny_by_default("test"),
             &std::env::temp_dir(),
+            ExecutionRequirements::unsafe_local(),
         )
-        .unwrap()
-        .admit(None)
-        .unwrap()
+        .unwrap();
+        let approval = prepared.approve("unsafe-test");
+        prepared.admit(Some(approval)).unwrap()
     }
 
     #[test]
@@ -147,5 +161,21 @@ mod tests {
             .execute(&plan)
             .unwrap();
         assert_eq!(report.termination, TerminationReason::WallTimeExceeded);
+    }
+
+    #[test]
+    fn direct_child_exit_terminates_background_descendants() {
+        let limits = ResourceLimits {
+            wall_time: Some(Duration::from_secs(1)),
+            output_bytes: Some(1_024),
+            ..ResourceLimits::backend_default()
+        };
+        let plan = plan(vec!["sh".into(), "-c".into(), "sleep 5 &".into()], limits);
+        let started = std::time::Instant::now();
+        let report = UnsafeLocalProcessSandbox::acknowledged()
+            .execute(&plan)
+            .unwrap();
+        assert!(report.succeeded());
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 }

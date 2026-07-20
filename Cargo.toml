@@ -4,6 +4,7 @@ members = [
     "crates/aghv-core",
     "crates/aghv-policy",
     "crates/aghv-executor",
+    "crates/aghv-control",
     "crates/aghv-sandbox",
     "crates/aghv-audit",
     "crates/aghv-snapshot",
@@ -21,6 +22,7 @@ rust-version = "1.85"
 aghv-core = { path = "crates/aghv-core" }
 aghv-policy = { path = "crates/aghv-policy" }
 aghv-executor = { path = "crates/aghv-executor" }
+aghv-control = { path = "crates/aghv-control" }
 aghv-sandbox = { path = "crates/aghv-sandbox" }
 aghv-audit = { path = "crates/aghv-audit" }
 aghv-snapshot = { path = "crates/aghv-snapshot" }
