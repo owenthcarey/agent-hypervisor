@@ -24,8 +24,9 @@ The project now has an end-to-end local execution plane:
 - The old subprocess backend remains available only through both
   `--backend unsafe-local` and `--allow-unsafe`.
 
-The secure local backend currently requires Linux, Bubblewrap, and Landlock ABI
-3 or newer. Network hostname allowlists, credential/service brokers,
+The secure local backend currently requires Linux, Bubblewrap, Landlock ABI 3
+or newer, and a host policy that permits Bubblewrap to create unprivileged user
+and mount namespaces. Network hostname allowlists, credential/service brokers,
 quota-backed workspaces, durable snapshots, and remote workers remain planned.
 
 See [the security model](docs/security-model.md) for guarantees, limitations,

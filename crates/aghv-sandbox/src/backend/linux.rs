@@ -36,10 +36,16 @@ impl LinuxSandbox {
                 "outbound networking is disabled by seccomp".into(),
             ];
             let bwrap = find_in_path("bwrap");
+            let namespaces_available = bwrap.as_deref().is_some_and(sandbox_namespaces_available);
             let abi = landlock_abi();
-            let available = bwrap.is_some() && abi.as_ref().is_ok_and(|version| *version >= 3);
+            let available = namespaces_available && abi.as_ref().is_ok_and(|version| *version >= 3);
             if let Some(bwrap) = bwrap.as_deref() {
-                if network_namespace_available(bwrap) {
+                if !namespaces_available {
+                    notes.push(
+                        "bubblewrap could not construct the required user and mount namespaces"
+                            .into(),
+                    );
+                } else if network_namespace_available(bwrap) {
                     notes.push("an isolated network namespace is also available".into());
                 } else {
                     notes.push(
@@ -313,9 +319,32 @@ fn build_bwrap_command(plan: &ExecutionPlan, helper: &Path) -> Result<Command, S
 }
 
 #[cfg(target_os = "linux")]
+fn sandbox_namespaces_available(bwrap: &Path) -> bool {
+    run_bwrap_probe(
+        bwrap,
+        &[
+            "--die-with-parent",
+            "--unshare-user",
+            "--unshare-pid",
+            "--unshare-ipc",
+            "--unshare-uts",
+            "--ro-bind",
+            "/",
+            "/",
+            "--proc",
+            "/proc",
+            "--dev",
+            "/dev",
+            "/bin/true",
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
 fn network_namespace_available(bwrap: &Path) -> bool {
-    Command::new(bwrap)
-        .args([
+    run_bwrap_probe(
+        bwrap,
+        &[
             "--die-with-parent",
             "--unshare-user",
             "--unshare-net",
@@ -323,7 +352,14 @@ fn network_namespace_available(bwrap: &Path) -> bool {
             "/",
             "/",
             "/bin/true",
-        ])
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn run_bwrap_probe(bwrap: &Path, arguments: &[&str]) -> bool {
+    Command::new(bwrap)
+        .args(arguments)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

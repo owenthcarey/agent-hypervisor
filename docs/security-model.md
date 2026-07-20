@@ -59,6 +59,10 @@ The `linux-landlock` backend uses several complementary controls:
    On wall-time expiry it kills the entire session process group and waits for
    all pipes to close.
 
+Backend discovery executes a minimal Bubblewrap probe. If host policy blocks
+the required user or mount namespace, the backend reports itself unavailable
+and admission refuses to spawn a task.
+
 The task entrypoint is always executable. An exact `proc.spawn` capability
 expands the set of executable files available to it and its descendants.
 Wildcard executable capabilities are rejected by this backend.
