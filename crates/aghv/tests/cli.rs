@@ -58,6 +58,36 @@ fn submit_unsafe_echo(
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+fn execute_unsafe_task(state: &std::path::Path, audit: &std::path::Path, task_id: &str) -> Output {
+    run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "execute",
+        task_id,
+        "--allow-unsafe",
+        "--json",
+    ])
+}
+
+fn verify_durable_task(state: &std::path::Path, task_id: &str) -> serde_json::Value {
+    let output = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "verify",
+        task_id,
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[test]
 fn doctor_reports_backend_support_as_json() {
     let output = run(&["doctor"]);
@@ -271,17 +301,7 @@ fn durable_task_is_approved_and_executed_across_processes() {
     assert!(String::from_utf8_lossy(&missing_acknowledgement.stderr)
         .contains("also requires --allow-unsafe"));
 
-    let executed = run(&[
-        "task",
-        "--state-dir",
-        state.to_str().unwrap(),
-        "--audit-log",
-        audit.to_str().unwrap(),
-        "execute",
-        task_id,
-        "--allow-unsafe",
-        "--json",
-    ]);
+    let executed = execute_unsafe_task(&state, &audit, task_id);
     assert!(
         executed.status.success(),
         "{}",
@@ -294,6 +314,9 @@ fn durable_task_is_approved_and_executed_across_processes() {
         fs::read_to_string(stdout_path).unwrap(),
         "persisted-output\n"
     );
+    let verified = verify_durable_task(&state, task_id);
+    assert_eq!(verified["status"], "completed");
+    assert!(verified["audit_events"].as_u64().unwrap() >= 10);
     assert!(aghv_audit::verify_file(&audit).is_ok());
     let _ignored = fs::remove_dir_all(directory);
 }
@@ -311,6 +334,38 @@ fn missing_durable_task_uses_the_stable_not_found_exit_code() {
     ]);
     assert_eq!(output.status.code(), Some(20));
     assert!(String::from_utf8_lossy(&output.stderr).contains("does not exist"));
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn audit_reconcile_repairs_an_unacknowledged_idempotent_delivery() {
+    let directory = temporary_directory("audit-reconcile");
+    let (workspace, state, audit) = task_paths(&directory);
+    let submitted = submit_unsafe_echo(&workspace, &state, &audit, "reconcile");
+    let task_id = submitted["task"]["request"]["task"]["id"].as_str().unwrap();
+    let state_file = state.join("tasks").join(task_id).join("state.json");
+    let mut persisted: serde_json::Value =
+        serde_json::from_slice(&fs::read(&state_file).unwrap()).unwrap();
+    let last = persisted["audit_events"]
+        .as_array_mut()
+        .unwrap()
+        .last_mut()
+        .unwrap();
+    last.as_object_mut().unwrap().remove("delivered_at");
+    last.as_object_mut().unwrap().remove("record_sequence");
+    last.as_object_mut().unwrap().remove("record_hash");
+    fs::write(&state_file, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
+
+    let reconciled = run(&["audit", "reconcile", "--state-dir", state.to_str().unwrap()]);
+    assert!(
+        reconciled.status.success(),
+        "{}",
+        String::from_utf8_lossy(&reconciled.stderr)
+    );
+    let value: serde_json::Value = serde_json::from_slice(&reconciled.stdout).unwrap();
+    assert_eq!(value["reconciliation"][0]["already_present"], 1);
+    assert_eq!(value["verification"][0]["task_id"], task_id);
+    assert!(aghv_audit::verify_file(&audit).is_ok());
     let _ignored = fs::remove_dir_all(directory);
 }
 

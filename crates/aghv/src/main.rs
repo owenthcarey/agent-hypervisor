@@ -83,11 +83,13 @@ fn error_exit_code(error: &anyhow::Error) -> u8 {
             | aghv_control::ControlError::WorkerStillActive { .. } => 22,
             aghv_control::ControlError::UnsupportedSchema(_)
             | aghv_control::ControlError::Integrity(_) => 23,
+            aghv_control::ControlError::Audit(_) => 40,
             aghv_control::ControlError::Io { .. }
             | aghv_control::ControlError::Serialize(_)
             | aghv_control::ControlError::AlreadyExists(_)
             | aghv_control::ControlError::InvalidTransition { .. }
-            | aghv_control::ControlError::Admission(_) => 24,
+            | aghv_control::ControlError::Admission(_)
+            | aghv_control::ControlError::MissingAuditLog(_) => 24,
         };
     }
     if let Some(error) = error.downcast_ref::<aghv_executor::AdmissionError>() {

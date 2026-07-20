@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use aghv_audit::AuditEvent;
 use aghv_core::{TaskId, TaskSpec, TaskStatus, TerminationReason};
 use aghv_executor::{AdmissionError, ApprovalRecord, ExecutionRequirements, PreparedAdmission};
 use aghv_policy::{Decision, Policy, PolicyEvaluation};
@@ -8,7 +9,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::ControlError;
 
-pub const CONTROL_SCHEMA_VERSION: u32 = 1;
+pub const CONTROL_SCHEMA_VERSION: u32 = 2;
+const LEGACY_CONTROL_SCHEMA_VERSION: u32 = 1;
+
+const fn supported_schema(version: u32) -> bool {
+    matches!(
+        version,
+        LEGACY_CONTROL_SCHEMA_VERSION | CONTROL_SCHEMA_VERSION
+    )
+}
 
 /// Immutable, re-playable input to admission.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -48,7 +57,7 @@ impl StoredRequest {
 
     /// Rebuild admission and reject any mutation of persisted bound inputs.
     pub fn prepare(&self) -> Result<PreparedAdmission, ControlError> {
-        if self.schema_version != CONTROL_SCHEMA_VERSION {
+        if !supported_schema(self.schema_version) {
             return Err(ControlError::UnsupportedSchema(self.schema_version));
         }
         let prepared = PreparedAdmission::prepare_with_requirements(
@@ -147,7 +156,11 @@ pub struct ExecutionLease {
     pub lease_id: String,
     pub holder_pid: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder_process_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub worker_process_group: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_process_identity: Option<String>,
     pub acquired_at: DateTime<Utc>,
     pub heartbeat_at: DateTime<Utc>,
 }
@@ -171,8 +184,44 @@ pub struct ExecutionOutcome {
     pub output_truncated: bool,
     pub stdout_path: PathBuf,
     pub stderr_path: PathBuf,
+    #[serde(default)]
+    pub stdout_artifact_bytes: u64,
+    #[serde(default)]
+    pub stderr_artifact_bytes: u64,
+    #[serde(default)]
+    pub stdout_artifact_sha256: String,
+    #[serde(default)]
+    pub stderr_artifact_sha256: String,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactDescriptor {
+    pub path: PathBuf,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactManifest {
+    pub recorded_at: DateTime<Utc>,
+    pub stdout: ArtifactDescriptor,
+    pub stderr: ArtifactDescriptor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DurableAuditEntry {
+    pub sequence: u64,
+    pub event_id: String,
+    pub event: AuditEvent,
+    pub created_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivered_at: Option<DateTime<Utc>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_sequence: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub record_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,6 +232,8 @@ pub struct StateTransition {
     pub to: TaskStatus,
     pub actor: String,
     pub detail: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audit_event_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -197,8 +248,12 @@ pub struct TaskState {
     pub lease: Option<ExecutionLease>,
     pub cancellation: Option<CancellationRequest>,
     pub outcome: Option<ExecutionOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifacts: Option<ArtifactManifest>,
     pub last_error: Option<String>,
     pub history: Vec<StateTransition>,
+    #[serde(default)]
+    pub audit_events: Vec<DurableAuditEntry>,
 }
 
 impl TaskState {
@@ -213,7 +268,7 @@ impl TaskState {
             }
             Decision::Allow { .. } => "task admitted and ready".into(),
         };
-        Self {
+        let mut state = Self {
             schema_version: CONTROL_SCHEMA_VERSION,
             task_id: request.task.id,
             request_digest: request.request_digest.clone(),
@@ -224,16 +279,58 @@ impl TaskState {
             lease: None,
             cancellation: None,
             outcome: None,
+            artifacts: None,
             last_error: None,
-            history: vec![StateTransition {
-                revision: 0,
-                at: now,
-                from: Some(TaskStatus::Pending),
-                to: status,
-                actor: "control-plane".into(),
-                detail,
-            }],
-        }
+            history: Vec::new(),
+            audit_events: Vec::new(),
+        };
+        state.queue_audit(AuditEvent::TaskSubmitted {
+            task_id: request.task.id,
+            description: request.task.description.clone(),
+            task_digest: request.task_digest.clone(),
+            request_digest: request.request_digest.clone(),
+            command: request.task.command.clone(),
+            workspace: request.workspace.display().to_string(),
+            capabilities: request.task.capabilities.iter().cloned().collect(),
+            limits: request.task.limits.clone(),
+            execution_requirements: Some(request.requirements.clone()),
+        });
+        state.queue_audit(AuditEvent::PolicyDecision {
+            task_id: request.task.id,
+            policy: request.policy.name.clone(),
+            policy_digest: request.policy_digest.clone(),
+            evaluation: request.evaluation.clone(),
+        });
+        let audit_event_id = state.queue_audit(AuditEvent::TaskStatusChanged {
+            task_id: request.task.id,
+            from: TaskStatus::Pending,
+            to: status,
+            detail: detail.clone(),
+        });
+        state.history.push(StateTransition {
+            revision: 0,
+            at: now,
+            from: Some(TaskStatus::Pending),
+            to: status,
+            actor: "control-plane".into(),
+            detail,
+            audit_event_id: Some(audit_event_id),
+        });
+        state
+    }
+
+    pub fn queue_audit(&mut self, event: AuditEvent) -> String {
+        let event_id = uuid::Uuid::new_v4().to_string();
+        self.audit_events.push(DurableAuditEntry {
+            sequence: self.audit_events.len() as u64,
+            event_id: event_id.clone(),
+            event,
+            created_at: Utc::now(),
+            delivered_at: None,
+            record_sequence: None,
+            record_hash: None,
+        });
+        event_id
     }
 
     pub fn transition(
@@ -253,19 +350,27 @@ impl TaskState {
         self.revision = self.revision.saturating_add(1);
         self.updated_at = Utc::now();
         self.status = next;
+        let detail = detail.into();
+        let audit_event_id = self.queue_audit(AuditEvent::TaskStatusChanged {
+            task_id: self.task_id,
+            from,
+            to: next,
+            detail: detail.clone(),
+        });
         self.history.push(StateTransition {
             revision: self.revision,
             at: self.updated_at,
             from: Some(from),
             to: next,
             actor: actor.into(),
-            detail: detail.into(),
+            detail,
+            audit_event_id: Some(audit_event_id),
         });
         Ok(())
     }
 
     pub fn verify_for(&self, request: &StoredRequest) -> Result<(), ControlError> {
-        if self.schema_version != CONTROL_SCHEMA_VERSION {
+        if !supported_schema(self.schema_version) {
             return Err(ControlError::UnsupportedSchema(self.schema_version));
         }
         if self.task_id != request.task.id || self.request_digest != request.request_digest {
@@ -273,6 +378,12 @@ impl TaskState {
                 "mutable task state is not bound to the stored request".into(),
             ));
         }
+        self.verify_history()?;
+        self.verify_audit_events()?;
+        self.verify_transition_audit_links()
+    }
+
+    fn verify_history(&self) -> Result<(), ControlError> {
         for (index, transition) in self.history.iter().enumerate() {
             if transition.revision != index as u64 {
                 return Err(ControlError::Integrity(format!(
@@ -303,6 +414,81 @@ impl TaskState {
             return Err(ControlError::Integrity(
                 "task history head does not match mutable state".into(),
             ));
+        }
+        Ok(())
+    }
+
+    fn verify_audit_events(&self) -> Result<(), ControlError> {
+        let mut event_ids = std::collections::BTreeSet::new();
+        for (index, entry) in self.audit_events.iter().enumerate() {
+            if entry.sequence != index as u64 {
+                return Err(ControlError::Integrity(format!(
+                    "durable audit event {} is out of sequence",
+                    entry.sequence
+                )));
+            }
+            if entry.event_id.trim().is_empty() || !event_ids.insert(&entry.event_id) {
+                return Err(ControlError::Integrity(
+                    "durable audit event ids must be non-empty and unique".into(),
+                ));
+            }
+            if entry.event.task_id() != self.task_id {
+                return Err(ControlError::Integrity(
+                    "durable audit event belongs to another task".into(),
+                ));
+            }
+            let delivery_fields = [
+                entry.delivered_at.is_some(),
+                entry.record_sequence.is_some(),
+                entry.record_hash.is_some(),
+            ];
+            if delivery_fields.iter().any(|value| *value)
+                && !delivery_fields.iter().all(|value| *value)
+            {
+                return Err(ControlError::Integrity(
+                    "durable audit delivery metadata is incomplete".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_transition_audit_links(&self) -> Result<(), ControlError> {
+        if self.schema_version != CONTROL_SCHEMA_VERSION {
+            return Ok(());
+        }
+        for transition in &self.history {
+            if transition.from == Some(transition.to) {
+                continue;
+            }
+            let event_id = transition.audit_event_id.as_ref().ok_or_else(|| {
+                ControlError::Integrity(format!(
+                    "state transition {} has no durable audit event",
+                    transition.revision
+                ))
+            })?;
+            let expected = self
+                .audit_events
+                .iter()
+                .find(|entry| &entry.event_id == event_id)
+                .ok_or_else(|| {
+                    ControlError::Integrity(format!(
+                        "state transition {} references a missing audit event",
+                        transition.revision
+                    ))
+                })?;
+            if !matches!(
+                expected.event,
+                AuditEvent::TaskStatusChanged { from, to, ref detail, .. }
+                    if Some(from) == transition.from
+                        && to == transition.to
+                        && detail == &transition.detail
+            ) {
+                return Err(ControlError::Integrity(format!(
+                    "state transition {} audit event does not match",
+                    transition.revision
+                )));
+            }
         }
         Ok(())
     }

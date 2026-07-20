@@ -21,6 +21,10 @@ The project now has an end-to-end local execution plane:
 - Tasks can be submitted, inspected, approved or rejected in another process,
   leased for exactly one execution, cancelled, and recovered after an executor
   crash. Persisted approvals authenticate the exact request and expiry.
+- Every durable lifecycle mutation atomically records a stable audit-event ID
+  and event payload in the task state. Delivery to the global JSONL chain is
+  idempotent, so a crash on either side of an append can be reconciled without
+  losing or duplicating the security event.
 - Unsupported capabilities or hard limits reject the task before process
   creation.
 - Policy decisions, approvals, backend selection, lifecycle transitions, and
@@ -31,6 +35,9 @@ The project now has an end-to-end local execution plane:
 - On Unix, supervision kills remaining process-group descendants when the task
   leader exits. It also polls durable cancellation requests while maintaining
   a lease heartbeat.
+- Captured artifacts have a task-bound manifest with independent byte counts
+  and SHA-256 digests. Inspection and verification fail closed if an artifact
+  is missing, replaced, truncated, or modified.
 
 The secure local backend currently requires Linux, Bubblewrap, Landlock ABI 3
 or newer, and a host policy that permits Bubblewrap to create unprivileged user
@@ -130,6 +137,7 @@ cargo run -p aghv -- task approve <TASK_ID> \
   --reason 'reviewed exact request' \
   --yes
 cargo run -p aghv -- task execute <TASK_ID> --json
+cargo run -p aghv -- task verify <TASK_ID>
 cargo run -p aghv -- task list
 ```
 
@@ -149,6 +157,14 @@ If an executor crashes while holding a lease, inspect the task and use
 worker process group, then marks the task failed. It never silently retries
 possibly non-idempotent work. Recovery of a started worker fails closed on
 platforms where process-group liveness and cleanup are unavailable.
+
+`task verify` first delivers any pending durable audit events idempotently,
+then cross-checks the immutable request, revisioned state, authenticated
+approval, audit event IDs and contents, chain record locations and hashes, and
+captured artifact manifests. Use `audit reconcile --state-dir <DIR>` to do the
+same for every task after a process or machine crash. Merely losing access to
+the audit destination never discards a transition: the task retains the event
+as pending and execution fails closed until it can be delivered.
 
 Machine-facing commands emit JSON on success. Stable error categories use exit
 codes `10`–`12` for admission, `20`–`24` for durable control state, `30`–`31`
@@ -188,11 +204,22 @@ approval issuance behind a separately authenticated service or account.
 
 ## Audit integrity
 
-Each JSONL record commits to its sequence, timestamp, typed event, and previous
-record hash. After every durable append, the chain head and record count are
-atomically replaced in a companion `.head` checkpoint. `aghv audit verify`
-checks record contents, ordering, links, and the checkpoint, including tail
-truncation relative to that checkpoint.
+Each new JSONL record has a stable event ID and commits to its schema version,
+sequence, timestamp, event ID, typed event, and previous record hash. Legacy
+version-1 records remain verifiable. After every durable append, the chain head
+and record count are atomically replaced in a companion `.head` checkpoint.
+`aghv audit verify` checks record contents, ordering, unique event IDs, links,
+and the checkpoint, including tail truncation relative to that checkpoint.
+
+For durable tasks, the control store retains every expected event in per-task
+order plus the global sequence and hash of its delivered audit record. Reconciliation retries an
+event by its stable ID: an identical existing record is accepted, while reuse
+of an ID for different contents is an integrity error. This closes the
+state-then-audit and audit-then-state crash windows without requiring a shared
+database transaction across the two files. Reconciliation may also advance a
+stale checkpoint or discard an incomplete final JSON fragment, but only when
+the anchored prefix is valid and every complete tail record exactly matches a
+pending durable event.
 
 Audit records include command arguments, limits, execution requirements,
 approval reasons, and canonical workspace paths.

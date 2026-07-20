@@ -90,3 +90,22 @@ pub enum AuditEvent {
         restored: bool,
     },
 }
+
+impl AuditEvent {
+    pub const fn task_id(&self) -> TaskId {
+        match self {
+            Self::TaskSubmitted { task_id, .. }
+            | Self::PolicyDecision { task_id, .. }
+            | Self::TaskStatusChanged { task_id, .. }
+            | Self::ApprovalResolved { task_id, .. }
+            | Self::BackendSelected { task_id, .. }
+            | Self::BackendRejected { task_id, .. }
+            | Self::ExecutionLeaseAcquired { task_id, .. }
+            | Self::CancellationRequested { task_id, .. }
+            | Self::ExecutionRecovered { task_id, .. }
+            | Self::TaskFinished { task_id, .. }
+            | Self::TaskFailed { task_id, .. }
+            | Self::Snapshot { task_id, .. } => *task_id,
+        }
+    }
+}

@@ -34,12 +34,14 @@ dependencies = [
  "serde_json",
  "sha2",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]
 name = "aghv-control"
 version = "0.1.0"
 dependencies = [
+ "aghv-audit",
  "aghv-core",
  "aghv-executor",
  "aghv-policy",
