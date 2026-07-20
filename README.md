@@ -9,8 +9,9 @@ tamper-evident audit trail.
 
 The project now has an end-to-end local execution plane:
 
-- Linux commands run in empty user, mount, PID, IPC, UTS, and network
-  namespaces assembled by Bubblewrap.
+- Linux commands run in empty user, mount, PID, IPC, and UTS namespaces
+  assembled by Bubblewrap. A network namespace is added when the host permits
+  it, while seccomp denies networking syscalls on every secure run.
 - An in-sandbox init applies Landlock filesystem/execute rules, rlimits,
   `no_new_privs`, and a seccomp denylist before executing the task.
 - Admission produces a digest-bound `ExecutionPlan`; sandbox backends do not
@@ -140,8 +141,9 @@ cargo test --workspace
 ```
 
 CI additionally installs Bubblewrap and requires the secure Linux integration
-test, which proves an admitted workspace read succeeds while an undeclared
-`/etc/passwd` read cannot reach host data.
+test, which proves the backend works on a restricted hosted runner, an admitted
+workspace read succeeds, and an undeclared `/etc/passwd` read cannot reach host
+data.
 
 ## License
 

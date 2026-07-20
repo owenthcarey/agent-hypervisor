@@ -5,7 +5,7 @@
 
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "linux")]
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use aghv_core::Capability;
 #[cfg(target_os = "linux")]
@@ -33,12 +33,21 @@ impl LinuxSandbox {
         {
             let mut notes = vec![
                 "filesystem access is enforced by mount namespaces and Landlock".into(),
-                "outbound networking is disabled by a network namespace".into(),
+                "outbound networking is disabled by seccomp".into(),
             ];
             let bwrap = find_in_path("bwrap");
             let abi = landlock_abi();
             let available = bwrap.is_some() && abi.as_ref().is_ok_and(|version| *version >= 3);
-            if bwrap.is_none() {
+            if let Some(bwrap) = bwrap.as_deref() {
+                if network_namespace_available(bwrap) {
+                    notes.push("an isolated network namespace is also available".into());
+                } else {
+                    notes.push(
+                        "the host denied network namespace setup; seccomp remains the network boundary"
+                            .into(),
+                    );
+                }
+            } else {
                 notes.push("bubblewrap executable was not found in PATH".into());
             }
             match abi {
@@ -254,7 +263,11 @@ fn build_bwrap_command(plan: &ExecutionPlan, helper: &Path) -> Result<Command, S
         "--unshare-pid",
         "--unshare-ipc",
         "--unshare-uts",
-        "--unshare-net",
+    ]);
+    if network_namespace_available(command.get_program().as_ref()) {
+        command.arg("--unshare-net");
+    }
+    command.args([
         "--clearenv",
         "--setenv",
         "PATH",
@@ -297,6 +310,25 @@ fn build_bwrap_command(plan: &ExecutionPlan, helper: &Path) -> Result<Command, S
             "__sandbox-init",
         ]);
     Ok(command)
+}
+
+#[cfg(target_os = "linux")]
+fn network_namespace_available(bwrap: &Path) -> bool {
+    Command::new(bwrap)
+        .args([
+            "--die-with-parent",
+            "--unshare-user",
+            "--unshare-net",
+            "--ro-bind",
+            "/",
+            "/",
+            "/bin/true",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
 }
 
 #[cfg(target_os = "linux")]
@@ -756,6 +788,26 @@ fn apply_seccomp() -> Result<(), SandboxError> {
 #[cfg(target_os = "linux")]
 fn denied_syscalls() -> Vec<libc::c_long> {
     vec![
+        // Networking is denied even when the host prevents Bubblewrap from
+        // constructing the defense-in-depth network namespace.
+        libc::SYS_socket,
+        libc::SYS_socketpair,
+        libc::SYS_connect,
+        libc::SYS_accept,
+        libc::SYS_accept4,
+        libc::SYS_bind,
+        libc::SYS_listen,
+        libc::SYS_shutdown,
+        libc::SYS_sendto,
+        libc::SYS_sendmsg,
+        libc::SYS_sendmmsg,
+        libc::SYS_recvfrom,
+        libc::SYS_recvmsg,
+        libc::SYS_recvmmsg,
+        libc::SYS_getsockname,
+        libc::SYS_getpeername,
+        libc::SYS_getsockopt,
+        libc::SYS_setsockopt,
         libc::SYS_mount,
         libc::SYS_umount2,
         libc::SYS_pivot_root,
@@ -820,6 +872,37 @@ mod tests {
         assert!(message.contains("net.connect"));
         assert!(message.contains("disk"));
         assert!(message.contains("bad workspace"));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn seccomp_denies_network_creation_and_io() {
+        let denied = denied_syscalls();
+        for syscall in [
+            libc::SYS_socket,
+            libc::SYS_socketpair,
+            libc::SYS_connect,
+            libc::SYS_accept,
+            libc::SYS_accept4,
+            libc::SYS_bind,
+            libc::SYS_listen,
+            libc::SYS_shutdown,
+            libc::SYS_sendto,
+            libc::SYS_sendmsg,
+            libc::SYS_sendmmsg,
+            libc::SYS_recvfrom,
+            libc::SYS_recvmsg,
+            libc::SYS_recvmmsg,
+            libc::SYS_getsockname,
+            libc::SYS_getpeername,
+            libc::SYS_getsockopt,
+            libc::SYS_setsockopt,
+        ] {
+            assert!(
+                denied.contains(&syscall),
+                "syscall {syscall} must be denied"
+            );
+        }
     }
 
     #[test]

@@ -43,15 +43,16 @@ evidence through an admitted workspace mount.
 
 The `linux-landlock` backend uses several complementary controls:
 
-1. Bubblewrap constructs fresh user, mount, PID, IPC, UTS, and network
-   namespaces. The root starts empty; only runtime files, synthetic `/proc` and
-   `/dev`, a tmpfs `/tmp`, the init helper, and an optional workspace bind are
-   exposed.
+1. Bubblewrap constructs fresh user, mount, PID, IPC, and UTS namespaces, plus
+   a network namespace when the host permits loopback setup. The root starts
+   empty; only runtime files, synthetic `/proc` and `/dev`, a tmpfs `/tmp`, the
+   init helper, and an optional workspace bind are exposed.
 2. The workspace is mounted read-only unless a filesystem-write capability is
    admitted.
 3. The init helper resolves the entrypoint, applies CPU, address-space, and
    process-count rlimits, installs a Landlock ruleset, installs `no_new_privs`
-   and a seccomp denylist, then calls `exec`.
+   and a seccomp denylist that blocks socket creation and network I/O, then
+   calls `exec`.
 4. Landlock grants runtime files read access but execute access only to the task
    entrypoint, known dynamic loaders, and exact `proc.spawn` grants.
 5. The parent drains stdout and stderr concurrently into a shared byte budget.
@@ -70,7 +71,7 @@ Wildcard executable capabilities are rejected by this backend.
 | `fs.write:/workspace/...` | Landlock + writable bind | Not enforced |
 | Exact `proc.spawn` | Landlock execute rule | Not enforced |
 | Wildcard `proc.spawn` | Rejected before spawn | Not enforced |
-| `net.connect` | Rejected; namespace has no external network | Not enforced |
+| `net.connect` | Rejected; seccomp denies networking syscalls, with an additional network namespace when available | Not enforced |
 | `credential.read` | Rejected; broker not implemented | Not enforced |
 | `service.invoke` | Rejected; broker not implemented | Not enforced |
 | Wall time | Parent process-group kill | Parent process-group kill |
@@ -84,9 +85,13 @@ Wildcard executable capabilities are rejected by this backend.
 ## Known limitations and next steps
 
 Hostname-specific networking needs an egress broker in a disconnected network
-namespace; Landlock network rules alone are port-based. Credentials and service
-invocations similarly need narrow host-side brokers rather than environment
-variables or broadly mounted sockets.
+namespace; Landlock network rules alone are port-based. Some hosts, including
+restricted CI runners, permit Bubblewrap's filesystem namespaces but deny its
+loopback setup. The backend detects that case and relies on its mandatory
+seccomp network denylist, so the network namespace is defense-in-depth rather
+than an availability requirement. Credentials and service invocations similarly
+need narrow host-side brokers rather than environment variables or broadly
+mounted sockets.
 
 The memory ceiling uses address space, which is stricter than a resident-memory
 ceiling. A delegated cgroup v2 controller should eventually provide more useful
