@@ -71,6 +71,9 @@ fn event_task_id(event: &aghv_audit::AuditEvent) -> TaskId {
         | AuditEvent::ApprovalResolved { task_id, .. }
         | AuditEvent::BackendSelected { task_id, .. }
         | AuditEvent::BackendRejected { task_id, .. }
+        | AuditEvent::ExecutionLeaseAcquired { task_id, .. }
+        | AuditEvent::CancellationRequested { task_id, .. }
+        | AuditEvent::ExecutionRecovered { task_id, .. }
         | AuditEvent::TaskFinished { task_id, .. }
         | AuditEvent::TaskFailed { task_id, .. }
         | AuditEvent::Snapshot { task_id, .. } => *task_id,

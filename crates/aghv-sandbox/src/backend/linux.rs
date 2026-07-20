@@ -10,13 +10,15 @@ use std::process::{Command, Stdio};
 use aghv_core::Capability;
 #[cfg(target_os = "linux")]
 use aghv_core::{CapabilityKind, ResourceLimits};
-use aghv_executor::ExecutionPlan;
+use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity};
 #[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
 #[cfg(target_os = "linux")]
 use crate::supervisor::supervise;
-use crate::{BackendSupport, ExecutionReport, Sandbox, SandboxError, SecurityLevel};
+use crate::{
+    BackendSupport, ExecutionControl, ExecutionReport, Sandbox, SandboxError, SecurityLevel,
+};
 
 #[derive(Debug, Clone)]
 pub struct LinuxSandbox {
@@ -96,6 +98,13 @@ impl Sandbox for LinuxSandbox {
 
     fn support(&self, plan: &ExecutionPlan) -> BackendSupport {
         let mut support = Self::platform_support();
+        if plan.requirements().backend != BackendClass::SecureLocal
+            || plan.requirements().minimum_security != MinimumSecurity::KernelEnforced
+        {
+            support
+                .plan_rejections
+                .push("execution plan does not require the secure local backend class".into());
+        }
         for capability in plan.capabilities().iter() {
             let supported = match capability {
                 Capability::FsRead(path) | Capability::FsWrite(path) => {
@@ -138,7 +147,11 @@ impl Sandbox for LinuxSandbox {
         support
     }
 
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionReport, SandboxError> {
+    fn execute_controlled(
+        &self,
+        plan: &ExecutionPlan,
+        control: &dyn ExecutionControl,
+    ) -> Result<ExecutionReport, SandboxError> {
         let support = self.support(plan);
         if !support.can_execute() {
             return Err(SandboxError::Unsupported(format_support_failure(&support)));
@@ -147,11 +160,11 @@ impl Sandbox for LinuxSandbox {
         {
             let staged_helper = StagedHelper::create(&self.helper_executable, plan.spec().id)?;
             let command = build_bwrap_command(plan, staged_helper.path())?;
-            supervise(command, plan, self.backend_name())
+            supervise(command, plan, self.backend_name(), control)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = plan;
+            let _ = (plan, control);
             Err(SandboxError::Unsupported(
                 "the secure local backend currently requires Linux".into(),
             ))

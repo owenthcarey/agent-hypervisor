@@ -12,6 +12,8 @@ pub enum SandboxError {
     Io(#[from] std::io::Error),
     #[error("sandbox setup failed: {0}")]
     Setup(String),
+    #[error("execution control failed: {0}")]
+    Control(String),
     #[error("sandbox output reader panicked")]
     OutputReaderPanicked,
 }

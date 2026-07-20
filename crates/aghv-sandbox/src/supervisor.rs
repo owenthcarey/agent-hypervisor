@@ -7,12 +7,15 @@ use aghv_executor::ExecutionPlan;
 use chrono::Utc;
 use sha2::{Digest, Sha256};
 
-use crate::{ExecutionReport, SandboxError, TerminationReason};
+use crate::{
+    ExecutionControl, ExecutionDirective, ExecutionReport, SandboxError, TerminationReason,
+};
 
 pub(crate) fn supervise(
     mut command: Command,
     plan: &ExecutionPlan,
     backend: &str,
+    control: &dyn ExecutionControl,
 ) -> Result<ExecutionReport, SandboxError> {
     command
         .stdin(Stdio::null())
@@ -28,6 +31,11 @@ pub(crate) fn supervise(
         .wall_time
         .unwrap_or(Duration::from_secs(300));
     let mut child = command.spawn().map_err(SandboxError::Spawn)?;
+    let process_group = child.id();
+    if let Err(error) = control.started(process_group) {
+        kill_process_group(&mut child)?;
+        return Err(SandboxError::Control(error));
+    }
     let stdout = child
         .stdout
         .take()
@@ -42,9 +50,23 @@ pub(crate) fn supervise(
     let stdout_reader = spawn_reader(stdout, Arc::clone(&budget));
     let stderr_reader = spawn_reader(stderr, Arc::clone(&budget));
 
+    let mut control_error = None;
     let termination = loop {
         if let Some(status) = child.try_wait()? {
+            terminate_remaining_process_group(process_group)?;
             break status_reason(status);
+        }
+        match control.checkpoint() {
+            Ok(ExecutionDirective::Continue) => {}
+            Ok(ExecutionDirective::Cancel) => {
+                kill_process_group(&mut child)?;
+                break TerminationReason::Cancelled;
+            }
+            Err(error) => {
+                kill_process_group(&mut child)?;
+                control_error = Some(error);
+                break TerminationReason::Cancelled;
+            }
         }
         if start.elapsed() >= wall_limit {
             kill_process_group(&mut child)?;
@@ -63,6 +85,10 @@ pub(crate) fn supervise(
         .lock()
         .map_err(|_| SandboxError::Setup("output budget lock was poisoned".into()))?
         .truncated;
+
+    if let Some(error) = control_error {
+        return Err(SandboxError::Control(error));
+    }
 
     Ok(ExecutionReport {
         task_id: plan.spec().id,
@@ -186,10 +212,30 @@ fn kill_process_group(child: &mut std::process::Child) -> Result<(), std::io::Er
     Ok(())
 }
 
+#[cfg(unix)]
+fn terminate_remaining_process_group(process_group: u32) -> Result<(), std::io::Error> {
+    let process_group = i32::try_from(process_group).unwrap_or(i32::MAX);
+    // SAFETY: the child was placed in a new session whose process group is its PID.
+    let result = unsafe { libc::kill(-process_group, libc::SIGKILL) };
+    if result == -1 {
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() != Some(libc::ESRCH) {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
 #[cfg(not(unix))]
 fn kill_process_group(child: &mut std::process::Child) -> Result<(), std::io::Error> {
     child.kill()?;
     let _status = child.wait()?;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn terminate_remaining_process_group(_process_group: u32) -> Result<(), std::io::Error> {
     Ok(())
 }
 

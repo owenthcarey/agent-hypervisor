@@ -3,6 +3,7 @@ pub mod check;
 pub mod doctor;
 pub mod policy;
 pub mod run;
+pub mod task;
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -153,6 +154,28 @@ pub fn audit_path(configured: Option<&Path>, create_parent: bool) -> Result<Path
             Err(error).with_context(|| format!("inspect audit path {}", resolved.display()))
         }
     }
+}
+
+pub fn control_path(configured: Option<&Path>) -> Result<PathBuf> {
+    let path = if let Some(path) = configured {
+        path.to_owned()
+    } else if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(state).join("aghv/control")
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        PathBuf::from(home).join(".local/state/aghv/control")
+    } else {
+        bail!("cannot choose a control path: set HOME, USERPROFILE, or XDG_STATE_HOME");
+    };
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    std::fs::create_dir_all(&absolute)
+        .with_context(|| format!("create control directory {}", absolute.display()))?;
+    std::fs::canonicalize(&absolute)
+        .with_context(|| format!("resolve control directory {}", absolute.display()))
 }
 
 #[cfg(test)]

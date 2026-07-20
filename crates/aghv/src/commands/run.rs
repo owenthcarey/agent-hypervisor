@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use aghv_audit::{AuditEvent, FileAuditLog};
 use aghv_core::{Task, TaskStatus};
-use aghv_executor::{ApprovalRecord, ExecutionPlan, PreparedAdmission};
+use aghv_executor::{ApprovalRecord, ExecutionPlan, ExecutionRequirements, PreparedAdmission};
 use aghv_policy::Decision;
 use aghv_sandbox::{LinuxSandbox, Sandbox, SecurityLevel, UnsafeLocalProcessSandbox};
 use anyhow::{bail, Context, Result};
@@ -15,6 +15,15 @@ use super::{audit_path, TaskArgs};
 pub enum BackendChoice {
     Secure,
     UnsafeLocal,
+}
+
+impl BackendChoice {
+    pub const fn requirements(self) -> ExecutionRequirements {
+        match self {
+            Self::Secure => ExecutionRequirements::secure_local(),
+            Self::UnsafeLocal => ExecutionRequirements::unsafe_local(),
+        }
+    }
 }
 
 #[derive(Debug, Args)]
@@ -40,13 +49,16 @@ pub struct RunArgs {
 
 pub fn run(args: &RunArgs) -> Result<()> {
     let spec = args.task.to_spec()?;
-    let prepared = PreparedAdmission::prepare(
+    let audit_path = audit_path(args.audit_log.as_deref(), true)?;
+    let prepared = PreparedAdmission::prepare_with_requirements(
         spec.clone(),
         args.task.load_policy()?,
         args.task.workspace(),
+        args.backend
+            .requirements()
+            .with_evidence_paths(audit_path.clone(), None),
     )?;
     let mut task = Task::new(spec);
-    let audit_path = audit_path(args.audit_log.as_deref(), true)?;
     if audit_path.starts_with(prepared.workspace()) {
         bail!(
             "audit log {} resolves inside workspace {}; choose a path outside the sandbox",
@@ -67,6 +79,7 @@ pub fn run(args: &RunArgs) -> Result<()> {
         workspace: prepared.workspace().display().to_string(),
         capabilities: task.spec.capabilities.iter().cloned().collect(),
         limits: task.spec.limits.clone(),
+        execution_requirements: Some(prepared.requirements().clone()),
     })?;
     audit.append(AuditEvent::PolicyDecision {
         task_id: task.spec.id,
@@ -106,6 +119,7 @@ fn resolve_policy(
                     approver: "cli-deny-default".into(),
                     request_digest: prepared.request_digest().into(),
                     expires_at: None,
+                    reason: Some("no approval was supplied".into()),
                 })?;
                 transition(
                     task,
@@ -124,6 +138,42 @@ fn resolve_policy(
                 approver: approval.approver.clone(),
                 request_digest: approval.request_digest.clone(),
                 expires_at: Some(approval.expires_at),
+                reason: Some("policy escalation auto-approved by explicit CLI flag".into()),
+            })?;
+            Ok(Some(approval))
+        }
+        Decision::Allow { .. } if matches!(args.backend, BackendChoice::UnsafeLocal) => {
+            transition(
+                task,
+                TaskStatus::AwaitingApproval,
+                "unsafe backend requires explicit acknowledgement",
+                audit,
+            )?;
+            if !args.allow_unsafe {
+                audit.append(AuditEvent::ApprovalResolved {
+                    task_id: task.spec.id,
+                    approved: false,
+                    approver: "cli-deny-default".into(),
+                    request_digest: prepared.request_digest().into(),
+                    expires_at: None,
+                    reason: Some("unsafe backend was not acknowledged".into()),
+                })?;
+                transition(
+                    task,
+                    TaskStatus::Cancelled,
+                    "unsafe backend was not acknowledged",
+                    audit,
+                )?;
+                bail!("--backend unsafe-local also requires --allow-unsafe");
+            }
+            let approval = prepared.approve("cli --allow-unsafe");
+            audit.append(AuditEvent::ApprovalResolved {
+                task_id: task.spec.id,
+                approved: true,
+                approver: approval.approver.clone(),
+                request_digest: approval.request_digest.clone(),
+                expires_at: Some(approval.expires_at),
+                reason: Some("unsafe backend explicitly acknowledged".into()),
             })?;
             Ok(Some(approval))
         }

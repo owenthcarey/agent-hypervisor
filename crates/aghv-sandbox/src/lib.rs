@@ -58,6 +58,35 @@ pub struct ExecutionReport {
     pub finished_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExecutionDirective {
+    Continue,
+    Cancel,
+}
+
+/// Called by process supervision while a task runs. Durable control planes use
+/// this hook for lease heartbeats and cancellation without exposing their
+/// storage implementation to sandbox backends.
+pub trait ExecutionControl: Send + Sync {
+    /// Record the OS process group as soon as the supervised child starts.
+    fn started(&self, process_group: u32) -> Result<(), String>;
+
+    fn checkpoint(&self) -> Result<ExecutionDirective, String>;
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct NoopExecutionControl;
+
+impl ExecutionControl for NoopExecutionControl {
+    fn started(&self, _process_group: u32) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn checkpoint(&self) -> Result<ExecutionDirective, String> {
+        Ok(ExecutionDirective::Continue)
+    }
+}
+
 impl ExecutionReport {
     pub fn exit_code(&self) -> Option<i32> {
         match self.termination {
@@ -78,5 +107,13 @@ impl ExecutionReport {
 pub trait Sandbox: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn support(&self, plan: &ExecutionPlan) -> BackendSupport;
-    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionReport, SandboxError>;
+    fn execute_controlled(
+        &self,
+        plan: &ExecutionPlan,
+        control: &dyn ExecutionControl,
+    ) -> Result<ExecutionReport, SandboxError>;
+
+    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionReport, SandboxError> {
+        self.execute_controlled(plan, &NoopExecutionControl)
+    }
 }
