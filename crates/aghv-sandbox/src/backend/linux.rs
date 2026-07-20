@@ -715,15 +715,21 @@ fn add_dynamic_loaders(ruleset: i32, access: u64) -> Result<(), SandboxError> {
 fn add_landlock_path(ruleset: i32, path: &Path, access: u64) -> Result<(), SandboxError> {
     use std::os::unix::ffi::OsStrExt;
 
-    let path = std::fs::canonicalize(path).map_err(|error| {
+    let resolved = std::fs::canonicalize(path).map_err(|error| {
         SandboxError::Setup(format!("resolve Landlock path {}: {error}", path.display()))
     })?;
-    let access = if path.is_file() {
-        access & (LL_EXECUTE | LL_WRITE_FILE | LL_READ_FILE | LL_TRUNCATE | LL_IOCTL_DEV)
-    } else {
+    let metadata = std::fs::metadata(&resolved).map_err(|error| {
+        SandboxError::Setup(format!(
+            "inspect Landlock path {}: {error}",
+            resolved.display()
+        ))
+    })?;
+    let access = if metadata.is_dir() {
         access
+    } else {
+        access & (LL_EXECUTE | LL_WRITE_FILE | LL_READ_FILE | LL_TRUNCATE | LL_IOCTL_DEV)
     };
-    let path = std::ffi::CString::new(path.as_os_str().as_bytes())
+    let path = std::ffi::CString::new(resolved.as_os_str().as_bytes())
         .map_err(|_| SandboxError::Setup("Landlock path contains a NUL byte".into()))?;
     // SAFETY: path is a valid C string and flags request a path-only descriptor.
     let fd = unsafe { libc::open(path.as_ptr(), libc::O_PATH | libc::O_CLOEXEC) };
@@ -743,7 +749,8 @@ fn add_landlock_path(ruleset: i32, path: &Path, access: u64) -> Result<(), Sandb
     close_fd(fd);
     if result < 0 {
         return Err(SandboxError::Setup(format!(
-            "add Landlock path rule: {}",
+            "add Landlock path rule for {}: {}",
+            resolved.display(),
             std::io::Error::last_os_error()
         )));
     }
