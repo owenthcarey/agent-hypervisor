@@ -1,48 +1,82 @@
-//! Sandbox execution backends for Agent Hypervisor.
-//!
-//! A [`Sandbox`] takes an admitted [`aghv_core::TaskSpec`] and executes its
-//! command in an isolated environment, enforcing the spec's capability set
-//! and resource limits. The isolation mechanism is backend-specific
-//! (subprocess with OS-level restrictions, container, microVM, remote
-//! worker).
+//! Fail-closed execution backends and process supervision.
 
 pub mod backend;
 pub mod error;
+mod supervisor;
 
-use aghv_core::{TaskId, TaskSpec};
+use aghv_core::{CapabilityKind, TaskId};
+use aghv_executor::ExecutionPlan;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-pub use backend::local::LocalProcessSandbox;
+pub use aghv_core::TerminationReason;
+pub use backend::linux::{run_sandbox_init, LinuxSandbox};
+pub use backend::unsafe_local::UnsafeLocalProcessSandbox;
 pub use error::SandboxError;
 
-/// The result of running a task to completion inside a sandbox.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExecutionReport {
-    pub task_id: TaskId,
-    pub exit_code: Option<i32>,
-    pub stdout: String,
-    pub stderr: String,
-    pub started_at: DateTime<Utc>,
-    pub finished_at: DateTime<Utc>,
-    /// True if the task was stopped for exceeding a resource limit.
-    pub limit_exceeded: bool,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SecurityLevel {
+    KernelEnforced,
+    Unsafe,
+    Unavailable,
 }
 
-impl ExecutionReport {
-    pub fn succeeded(&self) -> bool {
-        self.exit_code == Some(0) && !self.limit_exceeded
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendSupport {
+    pub backend: String,
+    pub security_level: SecurityLevel,
+    pub available: bool,
+    pub unsupported_capabilities: Vec<CapabilityKind>,
+    pub unsupported_limits: Vec<String>,
+    pub plan_rejections: Vec<String>,
+    pub notes: Vec<String>,
+}
+
+impl BackendSupport {
+    pub fn can_execute(&self) -> bool {
+        self.available
+            && self.unsupported_capabilities.is_empty()
+            && self.unsupported_limits.is_empty()
+            && self.plan_rejections.is_empty()
     }
 }
 
-/// An isolated execution environment for a single task.
-pub trait Sandbox: Send + Sync {
-    /// Backend name for logs and audit records (e.g. `"local-process"`).
-    fn backend_name(&self) -> &'static str;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecutionReport {
+    pub task_id: TaskId,
+    pub backend: String,
+    pub termination: TerminationReason,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+    pub stdout_bytes: u64,
+    pub stderr_bytes: u64,
+    pub stdout_sha256: String,
+    pub stderr_sha256: String,
+    pub output_truncated: bool,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: DateTime<Utc>,
+}
 
-    /// Run the task's command to completion and report the outcome.
-    ///
-    /// Implementations must enforce `spec.limits` and must not grant any
-    /// access beyond `spec.capabilities`.
-    fn execute(&self, spec: &TaskSpec) -> Result<ExecutionReport, SandboxError>;
+impl ExecutionReport {
+    pub fn exit_code(&self) -> Option<i32> {
+        match self.termination {
+            TerminationReason::Exit(code) => Some(code),
+            _ => None,
+        }
+    }
+
+    pub fn limit_exceeded(&self) -> bool {
+        matches!(self.termination, TerminationReason::WallTimeExceeded)
+    }
+
+    pub fn succeeded(&self) -> bool {
+        self.termination == TerminationReason::Exit(0)
+    }
+}
+
+pub trait Sandbox: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn support(&self, plan: &ExecutionPlan) -> BackendSupport;
+    fn execute(&self, plan: &ExecutionPlan) -> Result<ExecutionReport, SandboxError>;
 }

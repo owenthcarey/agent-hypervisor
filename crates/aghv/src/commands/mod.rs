@@ -1,24 +1,55 @@
+pub mod audit;
 pub mod check;
+pub mod doctor;
+pub mod policy;
 pub mod run;
 
-use aghv_core::{Capability, CapabilitySet, TaskSpec};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::time::Duration;
+
+use aghv_core::{Capability, CapabilitySet, ResourceLimits, TaskSpec};
 use aghv_policy::{Policy, Rule, RuleAction};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::Args;
 
-/// Task-definition flags shared by `run` and `check`.
 #[derive(Debug, Args)]
 pub struct TaskArgs {
-    /// Human-readable description of the task's intent.
     #[arg(long, default_value = "ad-hoc task")]
     pub description: String,
 
-    /// Capability grants, e.g. `fs.read:/workspace/*` or `net.connect:*.github.com`.
-    /// May be repeated.
+    /// Requested capability, e.g. `fs.read:/workspace/**`. May be repeated.
     #[arg(long = "grant", value_name = "KIND:PATTERN")]
     pub grants: Vec<String>,
 
-    /// The command to run inside the sandbox.
+    /// Host directory exposed inside the sandbox as `/workspace`.
+    #[arg(long, default_value = ".")]
+    pub workspace: PathBuf,
+
+    /// Versioned TOML policy. Uses the built-in development policy when omitted.
+    #[arg(long, value_name = "FILE")]
+    pub policy: Option<PathBuf>,
+
+    #[arg(long, default_value_t = 300)]
+    pub wall_time_secs: u64,
+
+    #[arg(long, default_value_t = 120)]
+    pub cpu_time_secs: u64,
+
+    #[arg(long, default_value_t = 1024)]
+    pub memory_mib: u64,
+
+    #[arg(long, default_value_t = 32)]
+    pub max_processes: u32,
+
+    #[arg(long, default_value_t = 8)]
+    pub output_mib: u64,
+
+    /// Total disk-write quota. Secure local execution rejects this until a
+    /// quota-backed workspace backend is configured.
+    #[arg(long)]
+    pub disk_write_mib: Option<u64>,
+
     #[arg(required = true, trailing_var_arg = true)]
     pub command: Vec<String>,
 }
@@ -28,47 +59,52 @@ impl TaskArgs {
         let capabilities: CapabilitySet = self
             .grants
             .iter()
-            .map(|g| parse_capability(g))
+            .map(|raw| Capability::from_str(raw).map_err(anyhow::Error::from))
             .collect::<Result<_>>()?;
-        Ok(
-            TaskSpec::new(self.description.clone(), self.command.clone())
-                .with_capabilities(capabilities),
+        let limits = ResourceLimits {
+            wall_time: Some(Duration::from_secs(self.wall_time_secs)),
+            cpu_time: Some(Duration::from_secs(self.cpu_time_secs)),
+            memory_bytes: Some(mib(self.memory_mib)?),
+            disk_write_bytes: self.disk_write_mib.map(mib).transpose()?,
+            max_processes: Some(self.max_processes),
+            network_egress_bytes: None,
+            output_bytes: Some(mib(self.output_mib)?),
+        };
+        let spec = TaskSpec::new(self.description.clone(), self.command.clone())
+            .with_capabilities(capabilities)
+            .with_limits(limits);
+        spec.validate().map_err(anyhow::Error::from)?;
+        Ok(spec)
+    }
+
+    pub fn load_policy(&self) -> Result<Policy> {
+        self.policy.as_deref().map_or_else(
+            || Ok(default_policy()),
+            |path| Policy::load(path).with_context(|| format!("load policy {}", path.display())),
         )
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
     }
 }
 
-fn parse_capability(raw: &str) -> Result<Capability> {
-    let Some((kind, value)) = raw.split_once(':') else {
-        bail!("invalid grant {raw:?}: expected KIND:PATTERN, e.g. fs.read:/workspace/*");
-    };
-    let value = value.to_owned();
-    Ok(match kind {
-        "fs.read" => Capability::FsRead(value),
-        "fs.write" => Capability::FsWrite(value),
-        "net.connect" => Capability::NetConnect(value),
-        "proc.spawn" => Capability::ProcSpawn(value),
-        "credential.read" => Capability::CredentialRead(value),
-        "service.invoke" => Capability::ServiceInvoke(value),
-        other => bail!(
-            "unknown capability kind {other:?} (expected one of: fs.read, fs.write, \
-             net.connect, proc.spawn, credential.read, service.invoke)"
-        ),
-    })
+fn mib(value: u64) -> Result<u64> {
+    value
+        .checked_mul(1 << 20)
+        .context("MiB value overflows a 64-bit byte count")
 }
 
-/// The built-in development policy used until policy files are implemented:
-/// workspace file access runs freely, network access requires approval, and
-/// everything else is denied.
 pub fn default_policy() -> Policy {
     Policy::deny_by_default("builtin-dev")
         .with_rule(Rule::new(
             "allow-workspace-read",
-            Capability::FsRead("/workspace/*".into()),
+            Capability::FsRead("/workspace/**".into()),
             RuleAction::Allow,
         ))
         .with_rule(Rule::new(
             "allow-workspace-write",
-            Capability::FsWrite("/workspace/*".into()),
+            Capability::FsWrite("/workspace/**".into()),
             RuleAction::Allow,
         ))
         .with_rule(Rule::new(
@@ -78,25 +114,53 @@ pub fn default_policy() -> Policy {
         ))
 }
 
+pub fn audit_path(configured: Option<&Path>, create_parent: bool) -> Result<PathBuf> {
+    let path = if let Some(path) = configured {
+        path.to_owned()
+    } else if let Some(state) = std::env::var_os("XDG_STATE_HOME") {
+        PathBuf::from(state).join("aghv/audit.jsonl")
+    } else if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
+    {
+        PathBuf::from(home).join(".local/state/aghv/audit.jsonl")
+    } else {
+        bail!("cannot choose an audit path: set HOME, USERPROFILE, or XDG_STATE_HOME");
+    };
+    let absolute = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir()?.join(path)
+    };
+    let parent = absolute
+        .parent()
+        .context("audit path must have a parent directory")?;
+    if create_parent {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("create audit directory {}", parent.display()))?;
+    } else if !parent.is_dir() {
+        bail!("audit directory {} does not exist", parent.display());
+    }
+    let parent = std::fs::canonicalize(parent)
+        .with_context(|| format!("resolve audit directory {}", parent.display()))?;
+    let file_name = absolute
+        .file_name()
+        .context("audit path must name a file")?;
+    let resolved = parent.join(file_name);
+    match std::fs::symlink_metadata(&resolved) {
+        Ok(_) => std::fs::canonicalize(&resolved)
+            .with_context(|| format!("resolve audit path {}", resolved.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(resolved),
+        Err(error) => {
+            Err(error).with_context(|| format!("inspect audit path {}", resolved.display()))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn parses_known_capability_kinds() {
-        assert_eq!(
-            parse_capability("fs.read:/workspace/*").unwrap(),
-            Capability::FsRead("/workspace/*".into())
-        );
-        assert_eq!(
-            parse_capability("net.connect:*.github.com").unwrap(),
-            Capability::NetConnect("*.github.com".into())
-        );
-    }
-
-    #[test]
-    fn rejects_malformed_grants() {
-        assert!(parse_capability("fs.read").is_err());
-        assert!(parse_capability("bogus:/x").is_err());
+    fn built_in_policy_is_valid() {
+        default_policy().validate().unwrap();
     }
 }

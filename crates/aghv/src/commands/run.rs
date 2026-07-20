@@ -1,92 +1,265 @@
-//! `ahv run`: admit, execute, and audit a task.
+use std::io::Write;
+use std::path::PathBuf;
 
-use aghv_audit::{AuditEvent, AuditLog};
-use aghv_policy::{ApprovalGate, ApprovalOutcome, Decision, DenyAll, PolicyEngine};
-use aghv_sandbox::{LocalProcessSandbox, Sandbox};
-use anyhow::{bail, Result};
-use clap::Args;
+use aghv_audit::{AuditEvent, FileAuditLog};
+use aghv_core::{Task, TaskStatus};
+use aghv_executor::{ApprovalRecord, ExecutionPlan, PreparedAdmission};
+use aghv_policy::Decision;
+use aghv_sandbox::{LinuxSandbox, Sandbox, SecurityLevel, UnsafeLocalProcessSandbox};
+use anyhow::{bail, Context, Result};
+use clap::{Args, ValueEnum};
 
-use super::{default_policy, TaskArgs};
+use super::{audit_path, TaskArgs};
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum BackendChoice {
+    Secure,
+    UnsafeLocal,
+}
 
 #[derive(Debug, Args)]
 pub struct RunArgs {
     #[command(flatten)]
     pub task: TaskArgs,
 
-    /// Automatically approve tasks that policy escalates to an approval gate.
+    #[arg(long, value_enum, default_value_t = BackendChoice::Secure)]
+    pub backend: BackendChoice,
+
+    /// Required in addition to `--backend unsafe-local`.
+    #[arg(long)]
+    pub allow_unsafe: bool,
+
+    /// Issue a digest-bound local approval for an escalated task.
     #[arg(long)]
     pub auto_approve: bool,
+
+    /// Durable audit log. Defaults to the user state directory.
+    #[arg(long)]
+    pub audit_log: Option<PathBuf>,
 }
 
 pub fn run(args: &RunArgs) -> Result<()> {
     let spec = args.task.to_spec()?;
-    let engine = PolicyEngine::new(default_policy());
-    let mut audit = AuditLog::new();
+    let prepared = PreparedAdmission::prepare(
+        spec.clone(),
+        args.task.load_policy()?,
+        args.task.workspace(),
+    )?;
+    let mut task = Task::new(spec);
+    let audit_path = audit_path(args.audit_log.as_deref(), true)?;
+    if audit_path.starts_with(prepared.workspace()) {
+        bail!(
+            "audit log {} resolves inside workspace {}; choose a path outside the sandbox",
+            audit_path.display(),
+            prepared.workspace().display()
+        );
+    }
+    let mut audit = FileAuditLog::open(&audit_path)
+        .with_context(|| format!("open audit log {}", audit_path.display()))?;
+    tracing::info!(path = %audit_path.display(), "using durable audit log");
 
     audit.append(AuditEvent::TaskSubmitted {
-        task_id: spec.id,
-        description: spec.description.clone(),
+        task_id: task.spec.id,
+        description: task.spec.description.clone(),
+        task_digest: prepared.task_digest().into(),
+        request_digest: prepared.request_digest().into(),
+        command: task.spec.command.clone(),
+        workspace: prepared.workspace().display().to_string(),
+        capabilities: task.spec.capabilities.iter().cloned().collect(),
+        limits: task.spec.limits.clone(),
     })?;
-
-    let decision = engine.evaluate(&spec);
     audit.append(AuditEvent::PolicyDecision {
-        task_id: spec.id,
-        verdict: format!("{decision:?}"),
+        task_id: task.spec.id,
+        policy: prepared.policy().name.clone(),
+        policy_digest: prepared.policy_digest().into(),
+        evaluation: prepared.evaluation().clone(),
     })?;
 
-    match decision {
-        Decision::Allow { .. } => {}
-        Decision::RequireApproval { reason } => {
-            let outcome = if args.auto_approve {
-                ApprovalOutcome::Approved {
-                    approver: "cli --auto-approve".into(),
-                }
-            } else {
-                DenyAll.request(&spec)
-            };
-            let approved = matches!(outcome, ApprovalOutcome::Approved { .. });
-            let resolved_by = match &outcome {
-                ApprovalOutcome::Approved { approver }
-                | ApprovalOutcome::Rejected { approver, .. } => approver.clone(),
-            };
-            audit.append(AuditEvent::ApprovalResolved {
-                task_id: spec.id,
-                approved,
-                approver: resolved_by,
-            })?;
-            if !approved {
-                bail!(
-                    "task requires approval ({reason:?}); re-run with --auto-approve \
-                     to approve it yourself"
-                );
-            }
-        }
+    let approval = resolve_policy(args, &prepared, &mut task, &mut audit)?;
+    let plan = prepared.admit(approval)?;
+    let backend = select_backend(args, &plan, &mut task, &mut audit)?;
+    execute_plan(&plan, backend.as_ref(), &mut task, &mut audit)
+}
+
+fn resolve_policy(
+    args: &RunArgs,
+    prepared: &PreparedAdmission,
+    task: &mut Task,
+    audit: &mut FileAuditLog,
+) -> Result<Option<ApprovalRecord>> {
+    match &prepared.evaluation().decision {
         Decision::Deny { reason } => {
+            transition(task, TaskStatus::Cancelled, "policy denied task", audit)?;
             bail!("task denied by policy: {reason:?}");
         }
+        Decision::RequireApproval { reason } => {
+            transition(
+                task,
+                TaskStatus::AwaitingApproval,
+                "policy requires approval",
+                audit,
+            )?;
+            if !args.auto_approve {
+                audit.append(AuditEvent::ApprovalResolved {
+                    task_id: task.spec.id,
+                    approved: false,
+                    approver: "cli-deny-default".into(),
+                    request_digest: prepared.request_digest().into(),
+                    expires_at: None,
+                })?;
+                transition(
+                    task,
+                    TaskStatus::Cancelled,
+                    "no approval was supplied",
+                    audit,
+                )?;
+                bail!(
+                    "task requires approval ({reason:?}); inspect the request digest and re-run with --auto-approve"
+                );
+            }
+            let approval = prepared.approve("cli --auto-approve");
+            audit.append(AuditEvent::ApprovalResolved {
+                task_id: task.spec.id,
+                approved: true,
+                approver: approval.approver.clone(),
+                request_digest: approval.request_digest.clone(),
+                expires_at: Some(approval.expires_at),
+            })?;
+            Ok(Some(approval))
+        }
+        Decision::Allow { .. } => Ok(None),
     }
+}
 
-    let sandbox = LocalProcessSandbox::new();
-    let report = sandbox.execute(&spec)?;
+fn select_backend(
+    args: &RunArgs,
+    plan: &ExecutionPlan,
+    task: &mut Task,
+    audit: &mut FileAuditLog,
+) -> Result<Box<dyn Sandbox>> {
+    let backend: Box<dyn Sandbox> = match args.backend {
+        BackendChoice::Secure => Box::new(LinuxSandbox::new(std::env::current_exe()?)),
+        BackendChoice::UnsafeLocal if args.allow_unsafe => {
+            Box::new(UnsafeLocalProcessSandbox::acknowledged())
+        }
+        BackendChoice::UnsafeLocal => {
+            audit.append(AuditEvent::BackendRejected {
+                task_id: task.spec.id,
+                backend: "unsafe-local-process".into(),
+                reasons: vec!["--allow-unsafe was not supplied".into()],
+            })?;
+            transition(
+                task,
+                TaskStatus::Failed,
+                "unsafe backend was not acknowledged",
+                audit,
+            )?;
+            bail!("--backend unsafe-local also requires --allow-unsafe");
+        }
+    };
 
-    audit.append(AuditEvent::TaskFinished {
-        task_id: spec.id,
-        exit_code: report.exit_code,
-        limit_exceeded: report.limit_exceeded,
+    let support = backend.support(plan);
+    if !support.can_execute() {
+        let mut reasons = support.notes;
+        reasons.extend(
+            support
+                .unsupported_capabilities
+                .into_iter()
+                .map(|capability| format!("unsupported capability: {capability}")),
+        );
+        reasons.extend(support.unsupported_limits);
+        reasons.extend(support.plan_rejections);
+        audit.append(AuditEvent::BackendRejected {
+            task_id: task.spec.id,
+            backend: support.backend,
+            reasons: reasons.clone(),
+        })?;
+        transition(
+            task,
+            TaskStatus::Failed,
+            "backend rejected execution plan",
+            audit,
+        )?;
+        bail!("backend rejected execution plan: {}", reasons.join("; "));
+    }
+    audit.append(AuditEvent::BackendSelected {
+        task_id: task.spec.id,
+        backend: backend.backend_name().into(),
+        plan_digest: plan.plan_digest().into(),
+        security_level: security_level_name(support.security_level).into(),
     })?;
+    transition(task, TaskStatus::Running, "execution started", audit)?;
+    Ok(backend)
+}
+
+fn execute_plan(
+    plan: &ExecutionPlan,
+    backend: &dyn Sandbox,
+    task: &mut Task,
+    audit: &mut FileAuditLog,
+) -> Result<()> {
+    let report = match backend.execute(plan) {
+        Ok(report) => report,
+        Err(error) => {
+            audit.append(AuditEvent::TaskFailed {
+                task_id: task.spec.id,
+                stage: "execution".into(),
+                error: error.to_string(),
+            })?;
+            transition(task, TaskStatus::Failed, "sandbox execution error", audit)?;
+            return Err(error.into());
+        }
+    };
+    let final_status = if report.succeeded() {
+        TaskStatus::Completed
+    } else {
+        TaskStatus::Failed
+    };
+    audit.append(AuditEvent::TaskFinished {
+        task_id: task.spec.id,
+        exit_code: report.exit_code(),
+        termination: report.termination.clone(),
+        stdout_bytes: report.stdout_bytes,
+        stderr_bytes: report.stderr_bytes,
+        stdout_sha256: report.stdout_sha256.clone(),
+        stderr_sha256: report.stderr_sha256.clone(),
+        output_truncated: report.output_truncated,
+    })?;
+    transition(task, final_status, "execution finished", audit)?;
     audit.verify()?;
 
-    print!("{}", report.stdout);
-    eprint!("{}", report.stderr);
-    tracing::info!(
-        task = %spec.id,
-        exit_code = ?report.exit_code,
-        audit_records = audit.len(),
-        "task finished"
-    );
-
+    std::io::stdout().write_all(&report.stdout)?;
+    std::io::stderr().write_all(&report.stderr)?;
+    if report.output_truncated {
+        eprintln!("aghv: captured output was truncated at the configured limit");
+    }
     if !report.succeeded() {
-        bail!("task failed (exit code {:?})", report.exit_code);
+        bail!("task failed: {:?}", report.termination);
     }
     Ok(())
+}
+
+fn transition(
+    task: &mut Task,
+    next: TaskStatus,
+    detail: &str,
+    audit: &mut FileAuditLog,
+) -> Result<()> {
+    let from = task.status;
+    task.transition(next)?;
+    audit.append(AuditEvent::TaskStatusChanged {
+        task_id: task.spec.id,
+        from,
+        to: next,
+        detail: detail.into(),
+    })?;
+    Ok(())
+}
+
+const fn security_level_name(level: SecurityLevel) -> &'static str {
+    match level {
+        SecurityLevel::KernelEnforced => "kernel_enforced",
+        SecurityLevel::Unsafe => "unsafe",
+        SecurityLevel::Unavailable => "unavailable",
+    }
 }

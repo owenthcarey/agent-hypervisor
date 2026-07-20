@@ -9,6 +9,9 @@ pub enum CoreError {
     #[error("invalid resource limit: {0}")]
     InvalidLimit(String),
 
+    #[error("invalid task: {0}")]
+    InvalidTask(String),
+
     #[error("invalid task state transition from {from:?} to {to:?}")]
     InvalidTransition {
         from: crate::task::TaskStatus,

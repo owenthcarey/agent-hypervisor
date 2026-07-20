@@ -1,0 +1,343 @@
+//! Admission-bound execution plans.
+//!
+//! Sandboxes execute only an [`ExecutionPlan`], never a caller-controlled raw
+//! task. The plan binds the task, policy, approval, and canonical workspace by
+//! digest so those inputs cannot be swapped after admission.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use aghv_core::{CapabilitySet, TaskSpec};
+use aghv_policy::{Decision, Policy, PolicyEngine, PolicyEvaluation};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum AdmissionError {
+    #[error("invalid task: {0}")]
+    InvalidTask(String),
+    #[error("invalid policy: {0}")]
+    InvalidPolicy(String),
+    #[error("workspace {path} is unavailable: {source}")]
+    Workspace {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("task denied by policy: {0}")]
+    Denied(String),
+    #[error("task requires an approval bound to request {request_digest}")]
+    ApprovalRequired { request_digest: String },
+    #[error("approval does not match this task, policy, and workspace")]
+    ApprovalMismatch,
+    #[error("approval expired at {0}")]
+    ApprovalExpired(DateTime<Utc>),
+    #[error("failed to serialize admission input: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRecord {
+    pub request_digest: String,
+    pub approver: String,
+    pub approved_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedAdmission {
+    spec: TaskSpec,
+    policy: Policy,
+    workspace: PathBuf,
+    evaluation: PolicyEvaluation,
+    task_digest: String,
+    policy_digest: String,
+    request_digest: String,
+}
+
+impl PreparedAdmission {
+    pub fn prepare(
+        spec: TaskSpec,
+        policy: Policy,
+        workspace: &Path,
+    ) -> Result<Self, AdmissionError> {
+        spec.validate()
+            .map_err(|error| AdmissionError::InvalidTask(error.to_string()))?;
+        policy.validate().map_err(AdmissionError::InvalidPolicy)?;
+        let workspace =
+            fs::canonicalize(workspace).map_err(|source| AdmissionError::Workspace {
+                path: workspace.display().to_string(),
+                source,
+            })?;
+        if !workspace.is_dir() {
+            return Err(AdmissionError::InvalidTask(format!(
+                "workspace {} is not a directory",
+                workspace.display()
+            )));
+        }
+
+        let evaluation = PolicyEngine::new(policy.clone()).evaluate_detailed(&spec);
+        let task_digest = digest_json(&spec)?;
+        let policy_digest = digest_json(&policy)?;
+        let request_digest = digest_json(&(&task_digest, &policy_digest, &workspace))?;
+        Ok(Self {
+            spec,
+            policy,
+            workspace,
+            evaluation,
+            task_digest,
+            policy_digest,
+            request_digest,
+        })
+    }
+
+    pub fn evaluation(&self) -> &PolicyEvaluation {
+        &self.evaluation
+    }
+
+    pub fn task(&self) -> &TaskSpec {
+        &self.spec
+    }
+
+    pub fn policy(&self) -> &Policy {
+        &self.policy
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn task_digest(&self) -> &str {
+        &self.task_digest
+    }
+
+    pub fn policy_digest(&self) -> &str {
+        &self.policy_digest
+    }
+
+    pub fn request_digest(&self) -> &str {
+        &self.request_digest
+    }
+
+    pub fn approve(&self, approver: impl Into<String>) -> ApprovalRecord {
+        let approved_at = Utc::now();
+        ApprovalRecord {
+            request_digest: self.request_digest.clone(),
+            approver: approver.into(),
+            approved_at,
+            expires_at: approved_at + chrono::TimeDelta::minutes(15),
+        }
+    }
+
+    pub fn admit(self, approval: Option<ApprovalRecord>) -> Result<ExecutionPlan, AdmissionError> {
+        match &self.evaluation.decision {
+            Decision::Deny { reason } => return Err(AdmissionError::Denied(format!("{reason:?}"))),
+            Decision::RequireApproval { .. } => match &approval {
+                Some(record) if record.request_digest == self.request_digest => {
+                    if record.expires_at < Utc::now() {
+                        return Err(AdmissionError::ApprovalExpired(record.expires_at));
+                    }
+                }
+                Some(_) => return Err(AdmissionError::ApprovalMismatch),
+                None => {
+                    return Err(AdmissionError::ApprovalRequired {
+                        request_digest: self.request_digest,
+                    })
+                }
+            },
+            Decision::Allow { .. } => {
+                if approval.is_some() {
+                    return Err(AdmissionError::ApprovalMismatch);
+                }
+            }
+        }
+
+        let granted_capabilities = self.spec.capabilities.clone();
+        let mut plan = ExecutionPlan {
+            spec: self.spec,
+            workspace: self.workspace,
+            granted_capabilities,
+            policy_name: self.policy.name,
+            task_digest: self.task_digest,
+            policy_digest: self.policy_digest,
+            request_digest: self.request_digest,
+            plan_digest: String::new(),
+            evaluation: self.evaluation,
+            approval,
+        };
+        plan.plan_digest = digest_json(&plan.digest_material())?;
+        Ok(plan)
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ExecutionPlan {
+    spec: TaskSpec,
+    workspace: PathBuf,
+    granted_capabilities: CapabilitySet,
+    policy_name: String,
+    task_digest: String,
+    policy_digest: String,
+    request_digest: String,
+    plan_digest: String,
+    evaluation: PolicyEvaluation,
+    approval: Option<ApprovalRecord>,
+}
+
+impl ExecutionPlan {
+    pub fn spec(&self) -> &TaskSpec {
+        &self.spec
+    }
+
+    pub fn workspace(&self) -> &Path {
+        &self.workspace
+    }
+
+    pub fn capabilities(&self) -> &CapabilitySet {
+        &self.granted_capabilities
+    }
+
+    pub fn policy_name(&self) -> &str {
+        &self.policy_name
+    }
+
+    pub fn task_digest(&self) -> &str {
+        &self.task_digest
+    }
+
+    pub fn policy_digest(&self) -> &str {
+        &self.policy_digest
+    }
+
+    pub fn request_digest(&self) -> &str {
+        &self.request_digest
+    }
+
+    pub fn plan_digest(&self) -> &str {
+        &self.plan_digest
+    }
+
+    pub fn evaluation(&self) -> &PolicyEvaluation {
+        &self.evaluation
+    }
+
+    pub fn approval(&self) -> Option<&ApprovalRecord> {
+        self.approval.as_ref()
+    }
+
+    fn digest_material(
+        &self,
+    ) -> (
+        &TaskSpec,
+        &Path,
+        &CapabilitySet,
+        &str,
+        &str,
+        &str,
+        &str,
+        &PolicyEvaluation,
+        &Option<ApprovalRecord>,
+    ) {
+        (
+            &self.spec,
+            &self.workspace,
+            &self.granted_capabilities,
+            &self.policy_name,
+            &self.task_digest,
+            &self.policy_digest,
+            &self.request_digest,
+            &self.evaluation,
+            &self.approval,
+        )
+    }
+}
+
+fn digest_json(value: &impl Serialize) -> Result<String, serde_json::Error> {
+    use std::fmt::Write as _;
+
+    let bytes = serde_json::to_vec(value)?;
+    let digest = Sha256::digest(bytes);
+    Ok(digest.iter().fold(
+        String::with_capacity(digest.len() * 2),
+        |mut output, byte| {
+            let _ = write!(output, "{byte:02x}");
+            output
+        },
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+
+    use aghv_core::Capability;
+    use aghv_policy::{Rule, RuleAction};
+
+    use super::*;
+
+    fn policy(action: RuleAction) -> Policy {
+        Policy::deny_by_default("test").with_rule(Rule::new(
+            "workspace-read",
+            Capability::FsRead("/workspace/**".into()),
+            action,
+        ))
+    }
+
+    fn spec() -> TaskSpec {
+        TaskSpec::new("read", vec!["true".into()]).with_capabilities(
+            [Capability::FsRead("/workspace/src/**".into())]
+                .into_iter()
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn admitted_plan_is_digest_bound() {
+        let prepared =
+            PreparedAdmission::prepare(spec(), policy(RuleAction::Allow), &env::temp_dir())
+                .unwrap();
+        let plan = prepared.admit(None).unwrap();
+        assert_eq!(plan.plan_digest().len(), 64);
+        assert_eq!(plan.policy_name(), "test");
+    }
+
+    #[test]
+    fn approval_cannot_be_reused_for_another_request() {
+        let first = PreparedAdmission::prepare(
+            spec(),
+            policy(RuleAction::RequireApproval),
+            &env::temp_dir(),
+        )
+        .unwrap();
+        let approval = first.approve("operator");
+        let mut changed = spec();
+        changed.description = "different".into();
+        let second = PreparedAdmission::prepare(
+            changed,
+            policy(RuleAction::RequireApproval),
+            &env::temp_dir(),
+        )
+        .unwrap();
+        assert!(matches!(
+            second.admit(Some(approval)),
+            Err(AdmissionError::ApprovalMismatch)
+        ));
+    }
+
+    #[test]
+    fn expired_approval_is_rejected() {
+        let prepared = PreparedAdmission::prepare(
+            spec(),
+            policy(RuleAction::RequireApproval),
+            &env::temp_dir(),
+        )
+        .unwrap();
+        let mut approval = prepared.approve("operator");
+        approval.expires_at = Utc::now() - chrono::TimeDelta::seconds(1);
+        assert!(matches!(
+            prepared.admit(Some(approval)),
+            Err(AdmissionError::ApprovalExpired(_))
+        ));
+    }
+}

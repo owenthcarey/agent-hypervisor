@@ -14,9 +14,9 @@ path = "src/main.rs"
 [dependencies]
 aghv-audit = { workspace = true }
 aghv-core = { workspace = true }
+aghv-executor = { workspace = true }
 aghv-policy = { workspace = true }
 aghv-sandbox = { workspace = true }
-aghv-snapshot = { workspace = true }
 anyhow = { workspace = true }
 clap = { workspace = true }
 serde_json = { workspace = true }

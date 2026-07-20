@@ -1,17 +1,17 @@
 use thiserror::Error;
 
-/// Errors surfaced by sandbox backends.
 #[derive(Debug, Error)]
 pub enum SandboxError {
-    #[error("task command is empty")]
-    EmptyCommand,
-
-    #[error("failed to spawn sandboxed process: {0}")]
+    #[error("backend rejected the execution plan: {0}")]
+    Unsupported(String),
+    #[error("required sandbox dependency is missing: {0}")]
+    MissingDependency(String),
+    #[error("failed to spawn sandbox process: {0}")]
     Spawn(#[source] std::io::Error),
-
     #[error("sandbox I/O error: {0}")]
     Io(#[from] std::io::Error),
-
-    #[error("backend does not support this platform: {0}")]
-    UnsupportedPlatform(String),
+    #[error("sandbox setup failed: {0}")]
+    Setup(String),
+    #[error("sandbox output reader panicked")]
+    OutputReaderPanicked,
 }
