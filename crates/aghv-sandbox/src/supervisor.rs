@@ -101,6 +101,7 @@ pub(crate) fn supervise(
         stdout_sha256: stdout.sha256,
         stderr_sha256: stderr.sha256,
         output_truncated,
+        workspace_snapshot: None,
         started_at,
         finished_at: Utc::now(),
     })

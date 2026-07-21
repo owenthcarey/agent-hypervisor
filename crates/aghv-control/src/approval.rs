@@ -83,7 +83,7 @@ impl LocalApprovalAuthority {
     }
 
     pub fn verify(&self, envelope: &ApprovalEnvelope) -> Result<(), ControlError> {
-        if !matches!(envelope.schema_version, 1 | CONTROL_SCHEMA_VERSION) {
+        if !matches!(envelope.schema_version, 1 | 2 | CONTROL_SCHEMA_VERSION) {
             return Err(ControlError::UnsupportedSchema(envelope.schema_version));
         }
         if envelope.authority != self.authority {
@@ -320,6 +320,30 @@ mod tests {
             .unwrap();
         approval.reason = "changed".into();
         assert!(authority.verify(&approval).is_err());
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn version_two_approvals_remain_verifiable() {
+        let root = temporary_root("version-two");
+        fs::create_dir_all(&root).unwrap();
+        let authority = LocalApprovalAuthority::open(&root).unwrap();
+        let mut approval = authority
+            .resolve(
+                TaskId::new(),
+                &"b".repeat(64),
+                ApprovalDecision::Approved,
+                "operator",
+                "legacy approval",
+                TimeDelta::minutes(5),
+            )
+            .unwrap();
+        approval.schema_version = 2;
+        approval.signature = hex_encode(&hmac_sha256(
+            &authority.key,
+            &approval_material(&approval).unwrap(),
+        ));
+        authority.verify(&approval).unwrap();
         let _ignored = fs::remove_dir_all(root);
     }
 

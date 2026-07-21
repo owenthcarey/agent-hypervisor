@@ -46,8 +46,8 @@ pub struct TaskArgs {
     #[arg(long, default_value_t = 8)]
     pub output_mib: u64,
 
-    /// Total disk-write quota. Secure local execution rejects this until a
-    /// quota-backed workspace backend is configured.
+    /// Hard total capacity of a secure transactional workspace, including its base snapshot.
+    /// Direct and unsafe-local execution cannot enforce this limit.
     #[arg(long)]
     pub disk_write_mib: Option<u64>,
 

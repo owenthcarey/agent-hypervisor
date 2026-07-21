@@ -14,6 +14,8 @@ pub enum SandboxError {
     Setup(String),
     #[error("execution control failed: {0}")]
     Control(String),
+    #[error("transactional workspace failure: {0}")]
+    Workspace(String),
     #[error("sandbox output reader panicked")]
     OutputReaderPanicked,
 }

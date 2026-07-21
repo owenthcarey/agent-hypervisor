@@ -6,7 +6,10 @@ use std::time::Duration;
 
 use aghv_audit::{AuditEvent, AuditRecord, FileAuditLog};
 use aghv_core::{TaskId, TaskStatus, TerminationReason};
-use aghv_executor::PreparedAdmission;
+use aghv_executor::{PreparedAdmission, TransactionBinding};
+use aghv_snapshot::{
+    inspect_tree, Changeset, FileSnapshotStore, SnapshotError, SnapshotId, SnapshotRef,
+};
 use chrono::{TimeDelta, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -14,10 +17,11 @@ use sha2::{Digest, Sha256};
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::model::OUTBOX_CONTROL_SCHEMA_VERSION;
 use crate::{
     ApprovalDecision, ApprovalEnvelope, ArtifactDescriptor, ArtifactManifest, CancellationRequest,
     ExecutionLease, ExecutionOutcome, LocalApprovalAuthority, PersistedTask, StoredRequest,
-    TaskState, TaskSummary, CONTROL_SCHEMA_VERSION,
+    TaskState, TaskSummary, WorkspaceTransactionStatus,
 };
 
 const REQUEST_FILE: &str = "request.json";
@@ -78,6 +82,12 @@ pub enum ControlError {
     Audit(#[from] aghv_audit::AuditError),
     #[error("task {0} has no bound audit log")]
     MissingAuditLog(TaskId),
+    #[error(
+        "workspace transaction for task {0} is partially applied; explicit recovery is required"
+    )]
+    WorkspaceRecoveryRequired(TaskId),
+    #[error(transparent)]
+    Snapshot(#[from] SnapshotError),
 }
 
 #[derive(Debug, Clone)]
@@ -111,12 +121,16 @@ pub struct TaskVerification {
     pub audit_records: usize,
     pub audit_head_hash: Option<String>,
     pub artifact_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_transaction: Option<WorkspaceTransactionStatus>,
 }
 
 #[derive(Debug, Clone)]
 pub struct ControlStore {
     root: PathBuf,
     tasks: PathBuf,
+    workspaces: PathBuf,
+    snapshots: FileSnapshotStore,
     authority: LocalApprovalAuthority,
 }
 
@@ -135,10 +149,23 @@ impl ControlStore {
         }
         fs::create_dir_all(&tasks).map_err(|source| io_error(&tasks, source))?;
         secure_directory(&tasks)?;
+        let workspaces = root.join("workspaces");
+        if fs::symlink_metadata(&workspaces).is_ok_and(|metadata| metadata.file_type().is_symlink())
+        {
+            return Err(ControlError::Integrity(format!(
+                "transaction workspace directory {} may not be a symlink",
+                workspaces.display()
+            )));
+        }
+        fs::create_dir_all(&workspaces).map_err(|source| io_error(&workspaces, source))?;
+        secure_directory(&workspaces)?;
+        let snapshots = FileSnapshotStore::open(root.join("snapshots"))?;
         let authority = LocalApprovalAuthority::open(&root)?;
         Ok(Self {
             root,
             tasks,
+            workspaces,
+            snapshots,
             authority,
         })
     }
@@ -151,7 +178,65 @@ impl ControlStore {
         &self.authority
     }
 
+    pub fn snapshot_store(&self) -> &FileSnapshotStore {
+        &self.snapshots
+    }
+
+    pub fn prepare_transaction(
+        &self,
+        task_id: TaskId,
+        workspace: &Path,
+    ) -> Result<TransactionBinding, ControlError> {
+        let base = self
+            .snapshots
+            .capture(task_id, "workspace-base", workspace)?;
+        self.transaction_binding(task_id, SnapshotRef::from(&base))
+    }
+
+    pub fn transaction_binding(
+        &self,
+        task_id: TaskId,
+        base_snapshot: SnapshotRef,
+    ) -> Result<TransactionBinding, ControlError> {
+        self.snapshots.verify_ref(&base_snapshot)?;
+        let work_directory = self.workspaces.join(task_id.to_string());
+        match fs::symlink_metadata(&work_directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {
+                if fs::read_dir(&work_directory)
+                    .map_err(|source| io_error(&work_directory, source))?
+                    .next()
+                    .is_some()
+                {
+                    return Err(ControlError::Integrity(format!(
+                        "transaction work directory {} is not empty",
+                        work_directory.display()
+                    )));
+                }
+            }
+            Ok(_) => {
+                return Err(ControlError::Integrity(format!(
+                    "transaction work path {} is not a real directory",
+                    work_directory.display()
+                )));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&work_directory)
+                    .map_err(|source| io_error(&work_directory, source))?;
+                secure_directory(&work_directory)?;
+                sync_directory(&self.workspaces)?;
+            }
+            Err(source) => return Err(io_error(&work_directory, source)),
+        }
+        Ok(TransactionBinding {
+            snapshot_store: self.snapshots.root().to_path_buf(),
+            base_snapshot,
+            result_snapshot_id: SnapshotId::new(),
+            work_directory,
+        })
+    }
+
     pub fn submit(&self, prepared: &PreparedAdmission) -> Result<PersistedTask, ControlError> {
+        self.verify_new_transaction(prepared)?;
         let request = StoredRequest::from_prepared(prepared);
         let state = TaskState::new(&request);
         let task = PersistedTask { request, state };
@@ -345,6 +430,11 @@ impl ControlStore {
             audit_records: reconciliation.audit_records,
             audit_head_hash: reconciliation.audit_head_hash,
             artifact_bytes,
+            workspace_transaction: task
+                .state
+                .workspace_transaction
+                .as_ref()
+                .map(|transaction| transaction.status),
         })
     }
 
@@ -447,6 +537,7 @@ impl ControlStore {
                 expected: "ready".into(),
             });
         }
+        Self::verify_transaction_ready(&task)?;
         if task.request.requires_approval() {
             let approval = task
                 .state
@@ -663,6 +754,84 @@ impl ControlStore {
         Ok(manifest)
     }
 
+    pub fn record_workspace_snapshot(
+        &self,
+        task_id: TaskId,
+        lease_id: &str,
+        result: &SnapshotRef,
+    ) -> Result<Changeset, ControlError> {
+        let task = self.load(task_id)?;
+        verify_lease(&task.state, task_id, lease_id)?;
+        let binding = task
+            .request
+            .requirements
+            .transaction
+            .as_ref()
+            .ok_or_else(|| ControlError::Integrity("task is not transactional".into()))?;
+        if result.id != binding.result_snapshot_id {
+            return Err(ControlError::Integrity(
+                "execution returned an unexpected workspace snapshot".into(),
+            ));
+        }
+        let store = FileSnapshotStore::open(&binding.snapshot_store)?;
+        let snapshot = store.verify_ref(result)?;
+        if snapshot.task_id != task_id {
+            return Err(ControlError::Integrity(
+                "workspace result snapshot belongs to another task".into(),
+            ));
+        }
+        let changeset = store.diff(&binding.base_snapshot, result)?;
+        let persisted = changeset.clone();
+        self.update(task_id, |_request, state| {
+            verify_lease(state, task_id, lease_id)?;
+            let transaction = state.workspace_transaction.as_mut().ok_or_else(|| {
+                ControlError::Integrity("transactional task has no workspace state".into())
+            })?;
+            if transaction.status != WorkspaceTransactionStatus::Prepared {
+                return Err(ControlError::Integrity(
+                    "workspace result can only be captured once".into(),
+                ));
+            }
+            transaction.result_snapshot = Some(result.clone());
+            transaction.changeset = Some(persisted.clone());
+            transaction.status = WorkspaceTransactionStatus::ChangesCaptured;
+            state.queue_audit(AuditEvent::WorkspaceChangesCaptured {
+                task_id,
+                base_snapshot_id: persisted.base.id,
+                result_snapshot_id: persisted.result.id,
+                result_root_digest: persisted.result.root_digest.clone(),
+                changeset_digest: persisted.digest.clone(),
+                summary: persisted.summary.clone(),
+            });
+            Ok(())
+        })?;
+        Ok(changeset)
+    }
+
+    pub fn abort_workspace_transaction(
+        &self,
+        task_id: TaskId,
+        lease_id: &str,
+        reason: &str,
+    ) -> Result<(), ControlError> {
+        self.update(task_id, |_request, state| {
+            verify_lease(state, task_id, lease_id)?;
+            let Some(transaction) = state.workspace_transaction.as_mut() else {
+                return Ok(());
+            };
+            if transaction.status == WorkspaceTransactionStatus::Prepared {
+                transaction.status = WorkspaceTransactionStatus::Aborted;
+                transaction.resolved_at = Some(Utc::now());
+                state.queue_audit(AuditEvent::WorkspaceTransactionAborted {
+                    task_id,
+                    reason: reason.to_owned(),
+                });
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     pub fn finish_execution(
         &self,
         task_id: TaskId,
@@ -671,6 +840,18 @@ impl ControlStore {
     ) -> Result<PersistedTask, ControlError> {
         self.update(task_id, |_request, state| {
             verify_lease(state, task_id, lease_id)?;
+            if state
+                .workspace_transaction
+                .as_ref()
+                .is_some_and(|transaction| {
+                    transaction.status == WorkspaceTransactionStatus::Prepared
+                })
+            {
+                return Err(ControlError::Integrity(
+                    "transactional execution must capture or abort its workspace before finishing"
+                        .into(),
+                ));
+            }
             let artifacts = state.artifacts.as_ref().ok_or_else(|| {
                 ControlError::Integrity("execution cannot finish without artifact manifest".into())
             })?;
@@ -706,6 +887,16 @@ impl ControlStore {
     ) -> Result<PersistedTask, ControlError> {
         self.update(task_id, |_request, state| {
             verify_lease(state, task_id, lease_id)?;
+            if let Some(transaction) = state.workspace_transaction.as_mut() {
+                if transaction.status == WorkspaceTransactionStatus::Prepared {
+                    transaction.status = WorkspaceTransactionStatus::Aborted;
+                    transaction.resolved_at = Some(Utc::now());
+                    state.queue_audit(AuditEvent::WorkspaceTransactionAborted {
+                        task_id,
+                        reason: error.to_owned(),
+                    });
+                }
+            }
             state.queue_audit(AuditEvent::TaskFailed {
                 task_id,
                 stage: stage.to_owned(),
@@ -716,6 +907,286 @@ impl ControlStore {
             state.transition(TaskStatus::Failed, "executor", "execution failed")?;
             Ok(())
         })
+    }
+
+    pub fn begin_workspace_apply(
+        &self,
+        task_id: TaskId,
+        recover: bool,
+    ) -> Result<PersistedTask, ControlError> {
+        let task_dir = self.require_task_dir(task_id)?;
+        let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
+        let mut task = self.load_unlocked(task_id)?;
+        if !task.state.status.is_terminal() {
+            return Err(ControlError::InvalidState {
+                task_id,
+                actual: task.state.status,
+                expected: "a terminal task with captured workspace changes".into(),
+            });
+        }
+        let transaction = task.state.workspace_transaction.as_mut().ok_or_else(|| {
+            ControlError::Integrity("task does not have a workspace transaction".into())
+        })?;
+        let mut apply_event = None;
+        match transaction.status {
+            WorkspaceTransactionStatus::ChangesCaptured => {
+                let current = inspect_tree(task.request.workspace())?;
+                if current.root_digest != transaction.base_snapshot.root_digest {
+                    return Err(SnapshotError::WorkspaceConflict {
+                        expected: transaction.base_snapshot.root_digest.clone(),
+                        actual: current.root_digest,
+                    }
+                    .into());
+                }
+                let changeset = transaction.changeset.as_ref().ok_or_else(|| {
+                    ControlError::Integrity("captured transaction has no changeset".into())
+                })?;
+                transaction.status = WorkspaceTransactionStatus::Applying;
+                transaction.apply_started_at = Some(Utc::now());
+                apply_event = Some(AuditEvent::WorkspaceApplyStarted {
+                    task_id,
+                    changeset_digest: changeset.digest.clone(),
+                    expected_root_digest: transaction.base_snapshot.root_digest.clone(),
+                });
+            }
+            WorkspaceTransactionStatus::Applying if recover => {}
+            WorkspaceTransactionStatus::Applying => {
+                return Err(ControlError::WorkspaceRecoveryRequired(task_id));
+            }
+            _ => {
+                return Err(ControlError::Integrity(format!(
+                    "workspace transaction cannot be applied from {:?}",
+                    transaction.status
+                )));
+            }
+        }
+        if let Some(event) = apply_event {
+            task.state.queue_audit(event);
+            task.state.verify_for(&task.request)?;
+            self.save_state(&task.state)?;
+        }
+        Ok(task)
+    }
+
+    pub fn complete_workspace_apply(
+        &self,
+        task_id: TaskId,
+        recover: bool,
+    ) -> Result<PersistedTask, ControlError> {
+        let task_dir = self.require_task_dir(task_id)?;
+        let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
+        let mut task = self.load_unlocked(task_id)?;
+        let binding = task
+            .request
+            .requirements
+            .transaction
+            .as_ref()
+            .ok_or_else(|| ControlError::Integrity("task is not transactional".into()))?;
+        let transaction = task.state.workspace_transaction.as_mut().ok_or_else(|| {
+            ControlError::Integrity("task has no workspace transaction state".into())
+        })?;
+        if transaction.status != WorkspaceTransactionStatus::Applying {
+            return Err(ControlError::Integrity(
+                "workspace apply has not been started".into(),
+            ));
+        }
+        if !task.state.audit_events.iter().rev().any(|entry| {
+            entry.delivered_at.is_some()
+                && matches!(entry.event, AuditEvent::WorkspaceApplyStarted { .. })
+        }) {
+            return Err(ControlError::Integrity(
+                "workspace apply intent has not reached the durable audit log".into(),
+            ));
+        }
+        let result = transaction.result_snapshot.clone().ok_or_else(|| {
+            ControlError::Integrity("workspace apply has no result snapshot".into())
+        })?;
+        let store = FileSnapshotStore::open(&binding.snapshot_store)?;
+        let current = inspect_tree(task.request.workspace())?;
+        if current.root_digest != result.root_digest {
+            let expected = if current.root_digest == transaction.base_snapshot.root_digest {
+                Some(transaction.base_snapshot.root_digest.as_str())
+            } else if recover {
+                None
+            } else {
+                return Err(ControlError::WorkspaceRecoveryRequired(task_id));
+            };
+            store.reconcile(&result, task.request.workspace(), expected)?;
+        }
+        transaction.status = WorkspaceTransactionStatus::Applied;
+        transaction.resolved_at = Some(Utc::now());
+        task.state.queue_audit(AuditEvent::WorkspaceApplied {
+            task_id,
+            snapshot_id: result.id,
+            root_digest: result.root_digest,
+        });
+        task.state.verify_for(&task.request)?;
+        self.save_state(&task.state)?;
+        Ok(task)
+    }
+
+    pub fn begin_workspace_rollback(
+        &self,
+        task_id: TaskId,
+        recover: bool,
+    ) -> Result<PersistedTask, ControlError> {
+        let task_dir = self.require_task_dir(task_id)?;
+        let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
+        let mut task = self.load_unlocked(task_id)?;
+        if !task.state.status.is_terminal() {
+            return Err(ControlError::InvalidState {
+                task_id,
+                actual: task.state.status,
+                expected: "a terminal transactional task".into(),
+            });
+        }
+        let transaction = task.state.workspace_transaction.as_mut().ok_or_else(|| {
+            ControlError::Integrity("task has no workspace transaction state".into())
+        })?;
+        match transaction.status {
+            WorkspaceTransactionStatus::Prepared
+            | WorkspaceTransactionStatus::ChangesCaptured
+            | WorkspaceTransactionStatus::Aborted => {
+                transaction.rollback_restores_source = false;
+                transaction.rollback_expected_digest = None;
+            }
+            WorkspaceTransactionStatus::Applying if recover => {
+                transaction.rollback_restores_source = true;
+                transaction.rollback_expected_digest = None;
+            }
+            WorkspaceTransactionStatus::Applied => {
+                let result = transaction.result_snapshot.as_ref().ok_or_else(|| {
+                    ControlError::Integrity("applied transaction has no result snapshot".into())
+                })?;
+                let current = inspect_tree(task.request.workspace())?;
+                if current.root_digest != result.root_digest {
+                    return Err(SnapshotError::WorkspaceConflict {
+                        expected: result.root_digest.clone(),
+                        actual: current.root_digest,
+                    }
+                    .into());
+                }
+                transaction.rollback_restores_source = true;
+                transaction.rollback_expected_digest = Some(result.root_digest.clone());
+            }
+            WorkspaceTransactionStatus::RollingBack if recover => {
+                // The first rollback attempt verified the complete result tree
+                // before recording its durable intent. A crash may leave the
+                // source partially reconciled, so explicit recovery resumes
+                // idempotently without requiring that now-impossible digest.
+                transaction.rollback_expected_digest = None;
+                task.state.verify_for(&task.request)?;
+                self.save_state(&task.state)?;
+                return Ok(task);
+            }
+            WorkspaceTransactionStatus::Applying | WorkspaceTransactionStatus::RollingBack => {
+                return Err(ControlError::WorkspaceRecoveryRequired(task_id));
+            }
+            WorkspaceTransactionStatus::RolledBack => {
+                return Err(ControlError::Integrity(
+                    "workspace transaction is already rolled back".into(),
+                ));
+            }
+        }
+        let base_snapshot = transaction.base_snapshot.clone();
+        let expected_root_digest = transaction.rollback_expected_digest.clone();
+        transaction.status = WorkspaceTransactionStatus::RollingBack;
+        task.state
+            .queue_audit(AuditEvent::WorkspaceRollbackStarted {
+                task_id,
+                base_snapshot_id: base_snapshot.id,
+                expected_root_digest,
+            });
+        task.state.verify_for(&task.request)?;
+        self.save_state(&task.state)?;
+        Ok(task)
+    }
+
+    pub fn complete_workspace_rollback(
+        &self,
+        task_id: TaskId,
+    ) -> Result<PersistedTask, ControlError> {
+        let task_dir = self.require_task_dir(task_id)?;
+        let _lock = TaskLock::exclusive(&task_dir.join(LOCK_FILE))?;
+        let mut task = self.load_unlocked(task_id)?;
+        let binding = task
+            .request
+            .requirements
+            .transaction
+            .as_ref()
+            .ok_or_else(|| ControlError::Integrity("task is not transactional".into()))?;
+        let transaction = task.state.workspace_transaction.as_mut().ok_or_else(|| {
+            ControlError::Integrity("task has no workspace transaction state".into())
+        })?;
+        if transaction.status != WorkspaceTransactionStatus::RollingBack {
+            return Err(ControlError::Integrity(
+                "workspace rollback has not been started".into(),
+            ));
+        }
+        if !task.state.audit_events.iter().rev().any(|entry| {
+            entry.delivered_at.is_some()
+                && matches!(entry.event, AuditEvent::WorkspaceRollbackStarted { .. })
+        }) {
+            return Err(ControlError::Integrity(
+                "workspace rollback intent has not reached the durable audit log".into(),
+            ));
+        }
+        let base_snapshot = transaction.base_snapshot.clone();
+        let restored_source = transaction.rollback_restores_source;
+        if restored_source {
+            let current = inspect_tree(task.request.workspace())?;
+            if current.root_digest != base_snapshot.root_digest {
+                FileSnapshotStore::open(&binding.snapshot_store)?.reconcile(
+                    &base_snapshot,
+                    task.request.workspace(),
+                    transaction.rollback_expected_digest.as_deref(),
+                )?;
+            }
+        }
+        transaction.status = WorkspaceTransactionStatus::RolledBack;
+        transaction.resolved_at = Some(Utc::now());
+        task.state.queue_audit(AuditEvent::WorkspaceRolledBack {
+            task_id,
+            snapshot_id: base_snapshot.id,
+            root_digest: base_snapshot.root_digest,
+            restored_source,
+        });
+        task.state.verify_for(&task.request)?;
+        self.save_state(&task.state)?;
+        Ok(task)
+    }
+
+    pub fn replay_task(
+        &self,
+        source_task_id: TaskId,
+        from_result: bool,
+    ) -> Result<PersistedTask, ControlError> {
+        let source = self.load(source_task_id)?;
+        let transaction = source.state.workspace_transaction.as_ref().ok_or_else(|| {
+            ControlError::Integrity("only transactional tasks can be replayed".into())
+        })?;
+        let base = if from_result {
+            transaction.result_snapshot.clone().ok_or_else(|| {
+                ControlError::Integrity("task has no captured result snapshot".into())
+            })?
+        } else {
+            transaction.base_snapshot.clone()
+        };
+        let mut spec = source.request.task.clone();
+        spec.id = TaskId::new();
+        spec.created_at = Utc::now();
+        spec.metadata
+            .insert("aghv.replay.source_task".into(), source_task_id.to_string());
+        let binding = self.transaction_binding(spec.id, base)?;
+        let mut requirements = source.request.requirements.clone();
+        requirements.transaction = Some(Box::new(binding));
+        let prepared = PreparedAdmission::prepare_with_requirements(
+            spec,
+            source.request.policy,
+            &source.request.workspace,
+            requirements,
+        )?;
+        self.submit(&prepared)
     }
 
     /// Resolve a lease left behind by a crashed executor. This never retries
@@ -771,6 +1242,16 @@ impl ControlStore {
                 .ok_or(ControlError::LeaseMismatch(task_id))?
                 .lease_id
                 .clone();
+            if let Some(transaction) = state.workspace_transaction.as_mut() {
+                if transaction.status == WorkspaceTransactionStatus::Prepared {
+                    transaction.status = WorkspaceTransactionStatus::Aborted;
+                    transaction.resolved_at = Some(Utc::now());
+                    state.queue_audit(AuditEvent::WorkspaceTransactionAborted {
+                        task_id,
+                        reason: reason.to_owned(),
+                    });
+                }
+            }
             state.queue_audit(AuditEvent::ExecutionRecovered {
                 task_id,
                 previous_lease_id,
@@ -842,12 +1323,13 @@ impl ControlStore {
                 verify_outcome_artifacts(outcome, manifest)?;
             }
         } else if task.state.outcome.is_some()
-            && task.state.schema_version == CONTROL_SCHEMA_VERSION
+            && task.state.schema_version >= OUTBOX_CONTROL_SCHEMA_VERSION
         {
             return Err(ControlError::Integrity(
                 "completed task has no artifact manifest".into(),
             ));
         }
+        verify_workspace_artifacts(&task)?;
         Ok(task)
     }
 
@@ -883,6 +1365,62 @@ impl ControlStore {
         }
         Ok(path)
     }
+
+    fn verify_new_transaction(&self, prepared: &PreparedAdmission) -> Result<(), ControlError> {
+        let Some(transaction) = prepared.transaction() else {
+            return Ok(());
+        };
+        if transaction.snapshot_store != self.snapshots.root() {
+            return Err(ControlError::Integrity(
+                "transaction snapshot store is not owned by this control store".into(),
+            ));
+        }
+        let expected_work_directory = self.workspaces.join(prepared.task().id.to_string());
+        if transaction.work_directory != expected_work_directory {
+            return Err(ControlError::Integrity(
+                "transaction work directory is not bound to its task in this control store".into(),
+            ));
+        }
+        match self.snapshots.load(transaction.result_snapshot_id) {
+            Err(SnapshotError::NotFound(_)) => {}
+            Ok(_) => {
+                return Err(ControlError::Integrity(
+                    "transaction result snapshot already exists".into(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure_empty_real_directory(&transaction.work_directory)
+    }
+
+    fn verify_transaction_ready(task: &PersistedTask) -> Result<(), ControlError> {
+        let Some(binding) = task.request.requirements.transaction.as_ref() else {
+            return Ok(());
+        };
+        let transaction = task
+            .state
+            .workspace_transaction
+            .as_ref()
+            .ok_or_else(|| ControlError::Integrity("transactional task has no state".into()))?;
+        if transaction.status != WorkspaceTransactionStatus::Prepared {
+            return Err(ControlError::InvalidState {
+                task_id: task.request.task.id,
+                actual: task.state.status,
+                expected: "a prepared workspace transaction".into(),
+            });
+        }
+        let store = FileSnapshotStore::open(&binding.snapshot_store)?;
+        match store.load(binding.result_snapshot_id) {
+            Err(SnapshotError::NotFound(_)) => {}
+            Ok(_) => {
+                return Err(ControlError::Integrity(
+                    "transaction result snapshot exists before execution".into(),
+                ));
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure_empty_real_directory(&binding.work_directory)
+    }
 }
 
 fn verify_audit_entries(
@@ -916,6 +1454,48 @@ fn verify_audit_entries(
                 expected.event_id
             )));
         }
+    }
+    Ok(())
+}
+
+fn verify_workspace_artifacts(task: &PersistedTask) -> Result<(), ControlError> {
+    let Some(binding) = task.request.requirements.transaction.as_ref() else {
+        return Ok(());
+    };
+    let transaction = task.state.workspace_transaction.as_ref().ok_or_else(|| {
+        ControlError::Integrity("transactional request has no durable workspace state".into())
+    })?;
+    let store = FileSnapshotStore::open(&binding.snapshot_store)?;
+    store.verify_ref(&transaction.base_snapshot)?;
+    if let Some(result) = &transaction.result_snapshot {
+        store.verify_ref(result)?;
+        let expected = store.diff(&transaction.base_snapshot, result)?;
+        if transaction.changeset.as_ref() != Some(&expected) {
+            return Err(ControlError::Integrity(
+                "durable workspace changeset does not match snapshot contents".into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_empty_real_directory(path: &Path) -> Result<(), ControlError> {
+    let metadata = fs::symlink_metadata(path).map_err(|source| io_error(path, source))?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return Err(ControlError::Integrity(format!(
+            "transaction work path {} is not a real directory",
+            path.display()
+        )));
+    }
+    if fs::read_dir(path)
+        .map_err(|source| io_error(path, source))?
+        .next()
+        .is_some()
+    {
+        return Err(ControlError::Integrity(format!(
+            "transaction work directory {} is not empty",
+            path.display()
+        )));
     }
     Ok(())
 }
@@ -1388,6 +1968,86 @@ mod tests {
         }
     }
 
+    fn completed_transactional_task(
+        store: &ControlStore,
+        workspace: &Path,
+        audit: &Path,
+    ) -> TaskId {
+        let task = TaskSpec::new("transaction test", vec!["true".into()]);
+        let task_id = task.id;
+        let binding = store.prepare_transaction(task_id, workspace).unwrap();
+        let requirements = ExecutionRequirements::unsafe_local()
+            .with_evidence_paths(audit, Some(store.root().to_path_buf()))
+            .with_transactional_workspace(binding.clone());
+        let prepared = PreparedAdmission::prepare_with_requirements(
+            task,
+            Policy::deny_by_default("transaction-test"),
+            workspace,
+            requirements,
+        )
+        .unwrap();
+        store.submit(&prepared).unwrap();
+        store
+            .resolve_approval(
+                task_id,
+                ApprovalDecision::Approved,
+                "operator",
+                "transaction reviewed",
+                TimeDelta::minutes(5),
+            )
+            .unwrap();
+        let lease = store.acquire_execution(task_id, &selection()).unwrap();
+        store
+            .snapshot_store()
+            .materialize(&binding.base_snapshot, &binding.work_directory)
+            .unwrap();
+        fs::write(binding.work_directory.join("result.txt"), b"staged").unwrap();
+        let result = store
+            .snapshot_store()
+            .capture_with_id(
+                binding.result_snapshot_id,
+                task_id,
+                "workspace result",
+                &binding.work_directory,
+            )
+            .unwrap();
+        let result = SnapshotRef::from(&result);
+        store
+            .record_workspace_snapshot(task_id, &lease.lease_id, &result)
+            .unwrap();
+        let artifacts = store
+            .persist_artifacts(task_id, &lease.lease_id, b"", b"")
+            .unwrap();
+        store
+            .finish_execution(
+                task_id,
+                &lease.lease_id,
+                ExecutionOutcome {
+                    backend: "unsafe-local-process".into(),
+                    termination: TerminationReason::Exit(0),
+                    exit_code: Some(0),
+                    stdout_bytes: 0,
+                    stderr_bytes: 0,
+                    stdout_sha256:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                    stderr_sha256:
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+                    output_truncated: false,
+                    stdout_path: artifacts.stdout.path.clone(),
+                    stderr_path: artifacts.stderr.path.clone(),
+                    stdout_artifact_bytes: artifacts.stdout.bytes,
+                    stderr_artifact_bytes: artifacts.stderr.bytes,
+                    stdout_artifact_sha256: artifacts.stdout.sha256.clone(),
+                    stderr_artifact_sha256: artifacts.stderr.sha256.clone(),
+                    started_at: Utc::now(),
+                    finished_at: Utc::now(),
+                },
+            )
+            .unwrap();
+        store.reconcile_audit(task_id).unwrap();
+        task_id
+    }
+
     #[test]
     fn task_survives_reopen_and_exact_approval_is_required() {
         let root = temporary_root("approval");
@@ -1643,6 +2303,81 @@ mod tests {
     }
 
     #[test]
+    fn workspace_apply_and_rollback_require_audited_intent_and_explicit_recovery() {
+        let root = temporary_root("transaction-recovery");
+        let workspace = root.join("workspace");
+        let audit = root.join("audit.jsonl");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::write(workspace.join("base.txt"), b"base").unwrap();
+        let store = ControlStore::open(root.join("state")).unwrap();
+        let task_id = completed_transactional_task(&store, &workspace, &audit);
+
+        let applying = store.begin_workspace_apply(task_id, false).unwrap();
+        assert_eq!(
+            applying
+                .state
+                .workspace_transaction
+                .as_ref()
+                .unwrap()
+                .status,
+            WorkspaceTransactionStatus::Applying
+        );
+        assert!(matches!(
+            store.complete_workspace_apply(task_id, false),
+            Err(ControlError::Integrity(message))
+                if message.contains("intent has not reached")
+        ));
+        assert_eq!(fs::read(workspace.join("base.txt")).unwrap(), b"base");
+
+        store.reconcile_audit(task_id).unwrap();
+        fs::write(workspace.join("partial.txt"), b"interrupted apply").unwrap();
+        assert!(matches!(
+            store.complete_workspace_apply(task_id, false),
+            Err(ControlError::WorkspaceRecoveryRequired(id)) if id == task_id
+        ));
+        let applied = store.complete_workspace_apply(task_id, true).unwrap();
+        assert_eq!(
+            applied.state.workspace_transaction.as_ref().unwrap().status,
+            WorkspaceTransactionStatus::Applied
+        );
+        assert!(workspace.join("result.txt").is_file());
+        assert!(!workspace.join("partial.txt").exists());
+
+        store.reconcile_audit(task_id).unwrap();
+        store.begin_workspace_rollback(task_id, false).unwrap();
+        assert!(matches!(
+            store.complete_workspace_rollback(task_id),
+            Err(ControlError::Integrity(message))
+                if message.contains("intent has not reached")
+        ));
+        store.reconcile_audit(task_id).unwrap();
+        fs::write(workspace.join("partial.txt"), b"interrupted rollback").unwrap();
+        assert!(matches!(
+            store.complete_workspace_rollback(task_id),
+            Err(ControlError::Snapshot(
+                SnapshotError::WorkspaceConflict { .. }
+            ))
+        ));
+        store.begin_workspace_rollback(task_id, true).unwrap();
+        let rolled_back = store.complete_workspace_rollback(task_id).unwrap();
+        assert_eq!(
+            rolled_back
+                .state
+                .workspace_transaction
+                .as_ref()
+                .unwrap()
+                .status,
+            WorkspaceTransactionStatus::RolledBack
+        );
+        assert_eq!(fs::read(workspace.join("base.txt")).unwrap(), b"base");
+        assert!(!workspace.join("result.txt").exists());
+        assert!(!workspace.join("partial.txt").exists());
+        store.reconcile_audit(task_id).unwrap();
+        store.verify_task(task_id).unwrap();
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn linux_process_identity_is_stable_for_the_current_process() {
         let first = process_identity(std::process::id()).unwrap();
@@ -1666,6 +2401,20 @@ mod tests {
         for transition in &mut state.history {
             transition.audit_event_id = None;
         }
+        PersistedTask { request, state }.verify().unwrap();
+        let _ignored = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn version_two_control_state_remains_readable() {
+        let root = temporary_root("version-two-state");
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let prepared = prepared(&workspace, RuleAction::RequireApproval);
+        let mut request = StoredRequest::from_prepared(&prepared);
+        request.schema_version = OUTBOX_CONTROL_SCHEMA_VERSION;
+        let mut state = TaskState::new(&request);
+        state.schema_version = OUTBOX_CONTROL_SCHEMA_VERSION;
         PersistedTask { request, state }.verify().unwrap();
         let _ignored = fs::remove_dir_all(root);
     }

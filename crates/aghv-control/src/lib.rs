@@ -14,7 +14,8 @@ pub use approval::LocalApprovalAuthority;
 pub use model::{
     ApprovalDecision, ApprovalEnvelope, ArtifactDescriptor, ArtifactManifest, CancellationRequest,
     DurableAuditEntry, ExecutionLease, ExecutionOutcome, PersistedTask, StateTransition,
-    StoredRequest, TaskState, TaskSummary, CONTROL_SCHEMA_VERSION,
+    StoredRequest, TaskState, TaskSummary, WorkspaceTransactionState, WorkspaceTransactionStatus,
+    CONTROL_SCHEMA_VERSION,
 };
 pub use store::{
     AuditReconciliation, BackendSelectionAudit, ControlError, ControlStore, TaskLock,

@@ -31,7 +31,7 @@ enum Command {
     Audit(commands::audit::AuditArgs),
     /// Report available security backends and kernel support.
     Doctor(commands::doctor::DoctorArgs),
-    /// Submit, approve, execute, inspect, and cancel durable tasks.
+    /// Manage durable tasks and transactional workspace changes.
     Task(commands::task::TaskCommandArgs),
 }
 
@@ -76,13 +76,15 @@ fn error_exit_code(error: &anyhow::Error) -> u8 {
             aghv_control::ControlError::ApprovalRequired(_)
             | aghv_control::ControlError::ApprovalExpired { .. }
             | aghv_control::ControlError::InvalidApproval(_)
-            | aghv_control::ControlError::InvalidState { .. } => 21,
+            | aghv_control::ControlError::InvalidState { .. }
+            | aghv_control::ControlError::WorkspaceRecoveryRequired(_) => 21,
             aghv_control::ControlError::LeaseConflict(_)
             | aghv_control::ControlError::LeaseMismatch(_)
             | aghv_control::ControlError::LeaseStillActive { .. }
             | aghv_control::ControlError::WorkerStillActive { .. } => 22,
             aghv_control::ControlError::UnsupportedSchema(_)
-            | aghv_control::ControlError::Integrity(_) => 23,
+            | aghv_control::ControlError::Integrity(_)
+            | aghv_control::ControlError::Snapshot(_) => 23,
             aghv_control::ControlError::Audit(_) => 40,
             aghv_control::ControlError::Io { .. }
             | aghv_control::ControlError::Serialize(_)
@@ -101,7 +103,8 @@ fn error_exit_code(error: &anyhow::Error) -> u8 {
             aghv_executor::AdmissionError::InvalidTask(_)
             | aghv_executor::AdmissionError::InvalidPolicy(_)
             | aghv_executor::AdmissionError::Workspace { .. }
-            | aghv_executor::AdmissionError::Serialize(_) => 12,
+            | aghv_executor::AdmissionError::Serialize(_)
+            | aghv_executor::AdmissionError::Snapshot(_) => 12,
         };
     }
     if error.downcast_ref::<aghv_audit::AuditError>().is_some() {
@@ -115,6 +118,7 @@ fn error_exit_code(error: &anyhow::Error) -> u8 {
             | aghv_sandbox::SandboxError::Io(_)
             | aghv_sandbox::SandboxError::Setup(_)
             | aghv_sandbox::SandboxError::Control(_)
+            | aghv_sandbox::SandboxError::Workspace(_)
             | aghv_sandbox::SandboxError::OutputReaderPanicked => 31,
         };
     }

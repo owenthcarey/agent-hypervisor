@@ -38,11 +38,21 @@ The project now has an end-to-end local execution plane:
 - Captured artifacts have a task-bound manifest with independent byte counts
   and SHA-256 digests. Inspection and verification fail closed if an artifact
   is missing, replaced, truncated, or modified.
+- Durable tasks run transactionally by default. An immutable, content-addressed
+  base snapshot is materialized into staging and result files are captured as a
+  second snapshot. Secure execution never mounts the source workspace; it can
+  change only through an explicit, audited `task apply`.
+- Deterministic changesets describe additions, removals, content and mode
+  changes, type changes, and unambiguous renames. Apply and rollback are
+  conflict-checked and use idempotent reconciliation to recover after a crash.
+- On secure Linux, `--disk-write-mib` sizes the transactional workspace tmpfs,
+  making the limit a kernel-enforced hard capacity that includes base files,
+  filesystem metadata, and task output.
 
 The secure local backend currently requires Linux, Bubblewrap, Landlock ABI 3
 or newer, and a host policy that permits Bubblewrap to create unprivileged user
 and mount namespaces. Network hostname allowlists, credential/service brokers,
-quota-backed workspaces, durable snapshots, and remote workers remain planned.
+cgroup-based resource accounting, and remote workers remain planned.
 
 See [the security model](docs/security-model.md) for guarantees, limitations,
 and the capability support matrix.
@@ -54,10 +64,10 @@ and the capability support matrix.
 | `aghv-core` | Validated capabilities, task specifications and lifecycle, resource limits. |
 | `aghv-policy` | Detailed policy evaluation, approval traits, and versioned TOML policy loading. |
 | `aghv-executor` | Digest-bound admission requests, approvals, and immutable execution plans. |
-| `aghv-control` | Durable requests, authenticated approvals, task state, leases, cancellation, recovery, and output artifacts. |
+| `aghv-control` | Durable requests, authenticated approvals, task state, leases, cancellation, transaction recovery, and output artifacts. |
 | `aghv-sandbox` | Robust process supervision, explicit unsafe backend, and hardened Linux backend. |
 | `aghv-audit` | Typed hash-chain plus crash-durable JSONL storage and head checkpoints. |
-| `aghv-snapshot` | Snapshot domain and in-memory prototype; durable capture/restore is not implemented yet. |
+| `aghv-snapshot` | Durable content-addressed snapshots, deterministic diffs, materialization, and conflict-checked reconciliation. |
 | `aghv` | CLI orchestration, policy inspection, backend diagnostics, and audit inspection. |
 
 ## Quickstart
@@ -117,7 +127,8 @@ that must survive restarts or be approved by another process, use the durable
 task commands. The control store defaults to `$XDG_STATE_HOME/aghv/control` or
 `$HOME/.local/state/aghv/control`.
 
-Submit an immutable request:
+Submit an immutable request. Durable submissions use transactional workspace
+mode by default:
 
 ```bash
 cargo run -p aghv -- task submit \
@@ -137,9 +148,49 @@ cargo run -p aghv -- task approve <TASK_ID> \
   --reason 'reviewed exact request' \
   --yes
 cargo run -p aghv -- task execute <TASK_ID> --json
+cargo run -p aghv -- task diff <TASK_ID>
+cargo run -p aghv -- task apply <TASK_ID> --yes
 cargo run -p aghv -- task verify <TASK_ID>
 cargo run -p aghv -- task list
 ```
+
+Execution captures a result snapshot even when the command exits nonzero, when
+the backend can finish capture safely. Secure execution does not expose the
+admitted source tree. `task apply` first verifies that the source still has the
+base tree digest, durably records and delivers an apply-intent audit event, and
+then reconciles individual paths. Review `task diff` before applying.
+
+Use `task rollback <TASK_ID> --yes` to discard unapplied changes or restore the
+base after an apply. `task replay <TASK_ID>` creates a new request from the
+immutable base; add `--from-result` to continue from the captured result.
+`task snapshots <TASK_ID>` lists the referenced base and any captured result;
+`task snapshot <SNAPSHOT_ID>` verifies and displays one manifest. A replay
+receives a new task ID, request digest, result snapshot ID, and audit history,
+and requires a new approval when the source request did.
+
+Apply and rollback are crash-resumable state machines. If an operation was
+interrupted after its audited intent, the normal command refuses to guess;
+inspect the workspace and resume with the same command plus `--recover --yes`.
+Reconciliation is idempotent and completes the tree to the selected immutable
+snapshot. External edits made before an apply, or after a completed apply but
+before rollback, produce a digest conflict instead of being overwritten.
+
+Secure transactional tasks may set a hard workspace capacity:
+
+```bash
+cargo run -p aghv -- task submit \
+  --workspace . \
+  --disk-write-mib 512 \
+  --grant 'fs.write:/workspace/**' \
+  -- sh -c 'printf result > /workspace/result.txt'
+```
+
+The capacity includes the materialized base, tmpfs metadata, and resulting
+files; it measures occupied transactional storage, not cumulative write I/O.
+Admission rejects a quota too small for the base. The unsafe-local backend can
+exercise transactional semantics for trusted development commands but reports
+the quota as unenforced. One-shot `run` and `--workspace-mode direct` retain
+direct source-tree behavior and cannot use the secure disk limit.
 
 `task execute --wait` waits for another process to approve or reject the task.
 `task cancel` immediately cancels a waiting task or leaves a durable request
@@ -160,8 +211,9 @@ platforms where process-group liveness and cleanup are unavailable.
 
 `task verify` first delivers any pending durable audit events idempotently,
 then cross-checks the immutable request, revisioned state, authenticated
-approval, audit event IDs and contents, chain record locations and hashes, and
-captured artifact manifests. Use `audit reconcile --state-dir <DIR>` to do the
+approval, audit event IDs and contents, chain record locations and hashes,
+captured artifact manifests, snapshot blobs, result manifests, and the
+recomputed changeset. Use `audit reconcile --state-dir <DIR>` to do the
 same for every task after a process or machine crash. Merely losing access to
 the audit destination never discards a transition: the task retains the event
 as pending and execution fails closed until it can be delivered.
@@ -242,8 +294,9 @@ cargo test --workspace
 
 CI additionally installs Bubblewrap and requires the secure Linux integration
 test, which proves the backend works on a restricted hosted runner, an admitted
-workspace read succeeds, and an undeclared `/etc/passwd` read cannot reach host
-data.
+workspace read succeeds, an undeclared `/etc/passwd` read cannot reach host
+data, transactional writes do not touch the source, and a sized tmpfs stops a
+task at its configured capacity.
 
 ## License
 

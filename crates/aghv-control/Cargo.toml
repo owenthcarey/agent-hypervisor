@@ -12,6 +12,7 @@ aghv-audit = { workspace = true }
 aghv-core = { workspace = true }
 aghv-executor = { workspace = true }
 aghv-policy = { workspace = true }
+aghv-snapshot = { workspace = true }
 chrono = { workspace = true }
 libc = { workspace = true }
 serde = { workspace = true }

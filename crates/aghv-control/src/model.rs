@@ -2,20 +2,24 @@ use std::path::{Path, PathBuf};
 
 use aghv_audit::AuditEvent;
 use aghv_core::{TaskId, TaskSpec, TaskStatus, TerminationReason};
-use aghv_executor::{AdmissionError, ApprovalRecord, ExecutionRequirements, PreparedAdmission};
+use aghv_executor::{
+    AdmissionError, ApprovalRecord, ExecutionRequirements, PreparedAdmission, WorkspaceMode,
+};
 use aghv_policy::{Decision, Policy, PolicyEvaluation};
+use aghv_snapshot::{Changeset, SnapshotId, SnapshotRef};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ControlError;
 
-pub const CONTROL_SCHEMA_VERSION: u32 = 2;
+pub const CONTROL_SCHEMA_VERSION: u32 = 3;
 const LEGACY_CONTROL_SCHEMA_VERSION: u32 = 1;
+pub(crate) const OUTBOX_CONTROL_SCHEMA_VERSION: u32 = 2;
 
 const fn supported_schema(version: u32) -> bool {
     matches!(
         version,
-        LEGACY_CONTROL_SCHEMA_VERSION | CONTROL_SCHEMA_VERSION
+        LEGACY_CONTROL_SCHEMA_VERSION | OUTBOX_CONTROL_SCHEMA_VERSION | CONTROL_SCHEMA_VERSION
     )
 }
 
@@ -210,6 +214,38 @@ pub struct ArtifactManifest {
     pub stderr: ArtifactDescriptor,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceTransactionStatus {
+    Prepared,
+    ChangesCaptured,
+    Applying,
+    Applied,
+    RollingBack,
+    RolledBack,
+    Aborted,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceTransactionState {
+    pub status: WorkspaceTransactionStatus,
+    pub base_snapshot: SnapshotRef,
+    pub result_snapshot_id: SnapshotId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result_snapshot: Option<SnapshotRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub changeset: Option<Changeset>,
+    pub workspace_quota_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub apply_started_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub rollback_restores_source: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback_expected_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_at: Option<DateTime<Utc>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DurableAuditEntry {
     pub sequence: u64,
@@ -250,6 +286,8 @@ pub struct TaskState {
     pub outcome: Option<ExecutionOutcome>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifacts: Option<ArtifactManifest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_transaction: Option<WorkspaceTransactionState>,
     pub last_error: Option<String>,
     pub history: Vec<StateTransition>,
     #[serde(default)]
@@ -268,6 +306,22 @@ impl TaskState {
             }
             Decision::Allow { .. } => "task admitted and ready".into(),
         };
+        let workspace_transaction = request
+            .requirements
+            .transaction
+            .as_ref()
+            .map(|transaction| WorkspaceTransactionState {
+                status: WorkspaceTransactionStatus::Prepared,
+                base_snapshot: transaction.base_snapshot.clone(),
+                result_snapshot_id: transaction.result_snapshot_id,
+                result_snapshot: None,
+                changeset: None,
+                workspace_quota_bytes: request.task.limits.disk_write_bytes,
+                apply_started_at: None,
+                rollback_restores_source: false,
+                rollback_expected_digest: None,
+                resolved_at: None,
+            });
         let mut state = Self {
             schema_version: CONTROL_SCHEMA_VERSION,
             task_id: request.task.id,
@@ -280,6 +334,7 @@ impl TaskState {
             cancellation: None,
             outcome: None,
             artifacts: None,
+            workspace_transaction,
             last_error: None,
             history: Vec::new(),
             audit_events: Vec::new(),
@@ -301,6 +356,24 @@ impl TaskState {
             policy_digest: request.policy_digest.clone(),
             evaluation: request.evaluation.clone(),
         });
+        if let Some(transaction) = &request.requirements.transaction {
+            state.queue_audit(AuditEvent::WorkspacePrepared {
+                task_id: request.task.id,
+                base_snapshot_id: transaction.base_snapshot.id,
+                base_root_digest: transaction.base_snapshot.root_digest.clone(),
+                result_snapshot_id: transaction.result_snapshot_id,
+                workspace_quota_bytes: request.task.limits.disk_write_bytes,
+            });
+            if let Some(source) = request.task.metadata.get("aghv.replay.source_task") {
+                if let Ok(source_task_id) = source.parse() {
+                    state.queue_audit(AuditEvent::TaskReplayed {
+                        task_id: request.task.id,
+                        source_task_id,
+                        base_snapshot_id: transaction.base_snapshot.id,
+                    });
+                }
+            }
+        }
         let audit_event_id = state.queue_audit(AuditEvent::TaskStatusChanged {
             task_id: request.task.id,
             from: TaskStatus::Pending,
@@ -380,7 +453,8 @@ impl TaskState {
         }
         self.verify_history()?;
         self.verify_audit_events()?;
-        self.verify_transition_audit_links()
+        self.verify_transition_audit_links()?;
+        self.verify_workspace_transaction(request)
     }
 
     fn verify_history(&self) -> Result<(), ControlError> {
@@ -454,7 +528,7 @@ impl TaskState {
     }
 
     fn verify_transition_audit_links(&self) -> Result<(), ControlError> {
-        if self.schema_version != CONTROL_SCHEMA_VERSION {
+        if self.schema_version < OUTBOX_CONTROL_SCHEMA_VERSION {
             return Ok(());
         }
         for transition in &self.history {
@@ -491,6 +565,68 @@ impl TaskState {
             }
         }
         Ok(())
+    }
+
+    fn verify_workspace_transaction(&self, request: &StoredRequest) -> Result<(), ControlError> {
+        match (
+            request.requirements.workspace_mode,
+            request.requirements.transaction.as_ref(),
+            self.workspace_transaction.as_ref(),
+        ) {
+            (WorkspaceMode::Direct, None, None) => Ok(()),
+            (WorkspaceMode::Transactional, Some(binding), Some(transaction)) => {
+                if transaction.base_snapshot != binding.base_snapshot
+                    || transaction.result_snapshot_id != binding.result_snapshot_id
+                    || transaction.workspace_quota_bytes != request.task.limits.disk_write_bytes
+                {
+                    return Err(ControlError::Integrity(
+                        "workspace transaction is not bound to its immutable request".into(),
+                    ));
+                }
+                if let Some(result) = &transaction.result_snapshot {
+                    if result.id != transaction.result_snapshot_id {
+                        return Err(ControlError::Integrity(
+                            "workspace result snapshot id does not match its binding".into(),
+                        ));
+                    }
+                }
+                if let Some(changeset) = &transaction.changeset {
+                    if changeset.base != transaction.base_snapshot
+                        || transaction.result_snapshot.as_ref() != Some(&changeset.result)
+                    {
+                        return Err(ControlError::Integrity(
+                            "workspace changeset does not match its snapshots".into(),
+                        ));
+                    }
+                }
+                let captured =
+                    transaction.result_snapshot.is_some() && transaction.changeset.is_some();
+                match transaction.status {
+                    WorkspaceTransactionStatus::Prepared | WorkspaceTransactionStatus::Aborted => {
+                        if captured {
+                            return Err(ControlError::Integrity(
+                                "uncaptured workspace transaction contains a result".into(),
+                            ));
+                        }
+                    }
+                    WorkspaceTransactionStatus::ChangesCaptured
+                    | WorkspaceTransactionStatus::Applying
+                    | WorkspaceTransactionStatus::Applied => {
+                        if !captured {
+                            return Err(ControlError::Integrity(
+                                "captured workspace transaction has no complete changeset".into(),
+                            ));
+                        }
+                    }
+                    WorkspaceTransactionStatus::RollingBack
+                    | WorkspaceTransactionStatus::RolledBack => {}
+                }
+                Ok(())
+            }
+            _ => Err(ControlError::Integrity(
+                "workspace mode, request binding, and durable transaction disagree".into(),
+            )),
+        }
     }
 }
 

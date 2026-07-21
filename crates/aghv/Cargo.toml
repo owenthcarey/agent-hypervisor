@@ -18,6 +18,7 @@ aghv-core = { workspace = true }
 aghv-executor = { workspace = true }
 aghv-policy = { workspace = true }
 aghv-sandbox = { workspace = true }
+aghv-snapshot = { workspace = true }
 anyhow = { workspace = true }
 chrono = { workspace = true }
 clap = { workspace = true }
