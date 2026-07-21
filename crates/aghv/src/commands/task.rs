@@ -15,9 +15,10 @@ use aghv_sandbox::{
     BackendSupport, ExecutionControl, ExecutionDirective, LinuxSandbox, Sandbox,
     UnsafeLocalProcessSandbox,
 };
+use aghv_snapshot::SnapshotId;
 use anyhow::{bail, Context, Result};
 use chrono::TimeDelta;
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::json;
 
 use super::run::BackendChoice;
@@ -57,6 +58,24 @@ enum TaskCommand {
     Recover(RecoverArgs),
     /// Reconcile audit delivery and verify requests, state, events, and artifacts.
     Verify(VerifyArgs),
+    /// Show the captured workspace changes for a transactional task.
+    Diff(TaskIdArgs),
+    /// Apply captured workspace changes to the source workspace.
+    Apply(ApplyArgs),
+    /// Discard staged changes or restore an already-applied base snapshot.
+    Rollback(ApplyArgs),
+    /// Submit a new task that executes from an immutable prior snapshot.
+    Replay(ReplayArgs),
+    /// Show and verify one immutable workspace snapshot.
+    Snapshot(SnapshotArgs),
+    /// List immutable snapshots belonging to a task.
+    Snapshots(TaskIdArgs),
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum WorkspaceChoice {
+    Direct,
+    Transactional,
 }
 
 #[derive(Debug, Args)]
@@ -70,6 +89,10 @@ struct SubmitArgs {
     /// Acknowledge that unsafe-local cannot enforce capabilities or hard OS limits.
     #[arg(long)]
     allow_unsafe: bool,
+
+    /// Run from an immutable snapshot and stage all writes until explicit apply.
+    #[arg(long, value_enum, default_value_t = WorkspaceChoice::Transactional)]
+    workspace_mode: WorkspaceChoice,
 }
 
 #[derive(Debug, Args)]
@@ -148,6 +171,33 @@ struct VerifyArgs {
     task_id: Option<TaskId>,
 }
 
+#[derive(Debug, Args)]
+struct ApplyArgs {
+    task_id: TaskId,
+
+    /// Resume a previously interrupted apply or rollback operation.
+    #[arg(long)]
+    recover: bool,
+
+    /// Confirm this source-workspace mutation or transaction resolution.
+    #[arg(long)]
+    yes: bool,
+}
+
+#[derive(Debug, Args)]
+struct ReplayArgs {
+    task_id: TaskId,
+
+    /// Replay from the captured result instead of the original base snapshot.
+    #[arg(long)]
+    from_result: bool,
+}
+
+#[derive(Debug, Args)]
+struct SnapshotArgs {
+    snapshot_id: SnapshotId,
+}
+
 pub fn task(args: &TaskCommandArgs) -> Result<()> {
     let state_path = control_path(args.state_dir.as_deref())?;
     let store = ControlStore::open(&state_path)
@@ -173,6 +223,12 @@ pub fn task(args: &TaskCommandArgs) -> Result<()> {
         TaskCommand::Cancel(command) => cancel(&store, &resolve_audit()?, command),
         TaskCommand::Recover(command) => recover(&store, &resolve_audit()?, command),
         TaskCommand::Verify(command) => verify(&store, command),
+        TaskCommand::Diff(command) => diff(&store, command.task_id),
+        TaskCommand::Apply(command) => apply(&store, &resolve_audit()?, command),
+        TaskCommand::Rollback(command) => rollback(&store, &resolve_audit()?, command),
+        TaskCommand::Replay(command) => replay(&store, &resolve_audit()?, command),
+        TaskCommand::Snapshot(command) => snapshot(&store, command.snapshot_id),
+        TaskCommand::Snapshots(command) => snapshots(&store, command.task_id),
     }
 }
 
@@ -180,16 +236,25 @@ fn submit(store: &ControlStore, audit_path: &Path, args: &SubmitArgs) -> Result<
     if matches!(args.backend, BackendChoice::UnsafeLocal) && !args.allow_unsafe {
         bail!("--backend unsafe-local also requires --allow-unsafe");
     }
-    let prepared = PreparedAdmission::prepare_with_requirements(
-        args.task.to_spec()?,
-        args.task.load_policy()?,
-        args.task.workspace(),
-        args.backend
-            .requirements()
-            .with_evidence_paths(audit_path.to_path_buf(), Some(store.root().to_path_buf())),
-    )?;
-    reject_mutable_evidence_paths(store.root(), audit_path, prepared.workspace())?;
+    let workspace = std::fs::canonicalize(args.task.workspace())
+        .with_context(|| format!("resolve workspace {}", args.task.workspace().display()))?;
+    reject_mutable_evidence_paths(store.root(), audit_path, &workspace)?;
     ensure_audit_ready(audit_path)?;
+    let spec = args.task.to_spec()?;
+    let mut requirements = args
+        .backend
+        .requirements()
+        .with_evidence_paths(audit_path.to_path_buf(), Some(store.root().to_path_buf()));
+    if matches!(args.workspace_mode, WorkspaceChoice::Transactional) {
+        requirements = requirements
+            .with_transactional_workspace(store.prepare_transaction(spec.id, &workspace)?);
+    }
+    let prepared = PreparedAdmission::prepare_with_requirements(
+        spec,
+        args.task.load_policy()?,
+        &workspace,
+        requirements,
+    )?;
     let backend_support = preflight(&prepared, args.backend)?;
     let persisted = store.submit(&prepared)?;
     let task_id = persisted.request.task.id;
@@ -338,6 +403,15 @@ fn execute_leased(
             return Err(error.into());
         }
     };
+    if let Some(snapshot) = report.workspace_snapshot.clone() {
+        store.record_workspace_snapshot(args.task_id, &lease.lease_id, &snapshot)?;
+    } else if plan.transaction().is_some() {
+        store.abort_workspace_transaction(
+            args.task_id,
+            &lease.lease_id,
+            "execution ended before a workspace result could be captured",
+        )?;
+    }
     let artifacts = store.persist_artifacts(
         args.task_id,
         &lease.lease_id,
@@ -428,6 +502,100 @@ fn verify(store: &ControlStore, args: &VerifyArgs) -> Result<()> {
     } else {
         println!("{}", serde_json::to_string_pretty(&store.verify_all()?)?);
     }
+    Ok(())
+}
+
+fn diff(store: &ControlStore, task_id: TaskId) -> Result<()> {
+    store.reconcile_audit(task_id)?;
+    let task = store.load(task_id)?;
+    let transaction = task
+        .state
+        .workspace_transaction
+        .as_ref()
+        .context("task is not transactional")?;
+    let changeset = transaction
+        .changeset
+        .as_ref()
+        .context("task has no captured workspace changes")?;
+    println!("{}", serde_json::to_string_pretty(changeset)?);
+    Ok(())
+}
+
+fn apply(store: &ControlStore, audit_path: &Path, args: &ApplyArgs) -> Result<()> {
+    if !args.yes {
+        bail!("workspace apply requires --yes after reviewing `aghv task diff`");
+    }
+    store.reconcile_audit(args.task_id)?;
+    let before = store.load(args.task_id)?;
+    enforce_bound_evidence(&before, store.root(), audit_path)?;
+    ensure_audit_ready(audit_path)?;
+    store.begin_workspace_apply(args.task_id, args.recover)?;
+    // The durable apply intent must reach the audit chain before source files
+    // can be changed.
+    store.reconcile_audit(args.task_id)?;
+    store.complete_workspace_apply(args.task_id, args.recover)?;
+    store.reconcile_audit(args.task_id)?;
+    let task = store.load(args.task_id)?;
+    println!("{}", serde_json::to_string_pretty(&task)?);
+    Ok(())
+}
+
+fn rollback(store: &ControlStore, audit_path: &Path, args: &ApplyArgs) -> Result<()> {
+    if !args.yes {
+        bail!("workspace rollback requires --yes");
+    }
+    store.reconcile_audit(args.task_id)?;
+    let before = store.load(args.task_id)?;
+    enforce_bound_evidence(&before, store.root(), audit_path)?;
+    ensure_audit_ready(audit_path)?;
+    store.begin_workspace_rollback(args.task_id, args.recover)?;
+    store.reconcile_audit(args.task_id)?;
+    store.complete_workspace_rollback(args.task_id)?;
+    store.reconcile_audit(args.task_id)?;
+    let task = store.load(args.task_id)?;
+    println!("{}", serde_json::to_string_pretty(&task)?);
+    Ok(())
+}
+
+fn replay(store: &ControlStore, audit_path: &Path, args: &ReplayArgs) -> Result<()> {
+    store.reconcile_audit(args.task_id)?;
+    let source = store.load(args.task_id)?;
+    enforce_bound_evidence(&source, store.root(), audit_path)?;
+    ensure_audit_ready(audit_path)?;
+    let replay = store.replay_task(args.task_id, args.from_result)?;
+    let task_id = replay.request.task.id;
+    let audit_reconciliation = store.reconcile_audit(task_id)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "task": store.load(task_id)?,
+            "audit_reconciliation": audit_reconciliation,
+        }))?
+    );
+    Ok(())
+}
+
+fn snapshot(store: &ControlStore, snapshot_id: SnapshotId) -> Result<()> {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&store.snapshot_store().load(snapshot_id)?)?
+    );
+    Ok(())
+}
+
+fn snapshots(store: &ControlStore, task_id: TaskId) -> Result<()> {
+    let task = store.load(task_id)?;
+    let transaction = task
+        .state
+        .workspace_transaction
+        .as_ref()
+        .context("task is not transactional")?;
+    let snapshot_store = store.snapshot_store();
+    let mut snapshots = vec![snapshot_store.load(transaction.base_snapshot.id)?];
+    if let Some(result) = &transaction.result_snapshot {
+        snapshots.push(snapshot_store.load(result.id)?);
+    }
+    println!("{}", serde_json::to_string_pretty(&snapshots)?);
     Ok(())
 }
 
@@ -565,9 +733,9 @@ fn reject_mutable_evidence_paths(
     audit_path: &Path,
     workspace: &Path,
 ) -> Result<()> {
-    if control_root.starts_with(workspace) {
+    if control_root.starts_with(workspace) || workspace.starts_with(control_root) {
         bail!(
-            "control store {} resolves inside workspace {}; choose a path outside the sandbox",
+            "control store {} overlaps workspace {}; choose disjoint paths",
             control_root.display(),
             workspace.display()
         );

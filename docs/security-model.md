@@ -27,7 +27,9 @@ The following are outside the current local threat model:
 `PreparedAdmission` validates task inputs and policy data, canonicalizes the
 host workspace, evaluates every requested capability, and hashes the task,
 policy, workspace, backend class, minimum security level, workspace mode, and
-configured evidence paths into a request digest. An approval contains that
+configured evidence paths into a request digest. Transactional requests also
+bind the base snapshot ID and root digest, snapshot store, predetermined result
+snapshot ID, and host-only staging location. An approval contains that
 digest, so changing any bound input invalidates the approval. One-shot approvals expire after 15 minutes.
 Durable approvals default to 15 minutes, may be configured up to 24 hours, and
 include their expiry in both the plan and audit trail.
@@ -100,6 +102,45 @@ does not distinguish two unsandboxed processes running under the same host user
 account. Strong human or service identity requires an approval service or
 separate account that keeps signing authority away from the submitting agent.
 
+## Transactional workspace boundary
+
+Durable task submission captures the canonical source tree into a mode-`0700`
+content-addressed store. Snapshot manifests and SHA-256-addressed blobs are
+mode `0600`; capture rejects non-UTF-8 paths and targets, sockets, devices, and
+FIFOs, and never follows symlinks. Manifests contain sorted normalized paths,
+entry types, modes, sizes, file digests, a tree digest, task provenance, and a
+timestamp. Loading a task re-verifies all referenced manifests and blobs and
+recomputes its changeset.
+
+The immutable base, rather than the mutable source directory, is materialized
+for execution. Secure Linux uses an in-memory `/workspace`; the explicitly
+unsafe compatibility backend uses a control-store-owned staging directory.
+Both capture a predetermined result snapshot after supervision has stopped the
+task process tree. The unsafe backend provides the same transaction lifecycle
+but does not turn staging into a capability or quota security boundary.
+
+Applying is deliberately separate from execution. The control plane verifies
+that the source still equals the base, records `workspace_apply_started` in
+task state, and requires that event to reach the durable audit chain before it
+changes a source path. Reconciliation uses atomic file and symlink replacement,
+deepest-first removal, final directory modes, and a resulting-tree digest
+check. The overall multi-file operation is crash-resumable rather than globally
+atomic. Its `applying` state blocks an ordinary retry; `--recover` explicitly
+authorizes idempotent completion of a partially reconciled tree.
+
+Rollback uses the same intent-before-mutation rule. Before restoring an applied
+base it requires the source to equal the captured result, protecting unrelated
+operator edits. An interrupted rollback similarly requires `--recover` before
+it relaxes that original-result precondition and completes the already-audited
+operation. Rolling back unapplied or aborted work only resolves durable state;
+the source was never changed.
+
+Snapshot integrity is local tamper evidence, not a separate-user trust anchor.
+Like approval keys and audit state, the store assumes the sandboxed task cannot
+reach the control directory. Another unsandboxed process running as the same
+host user can modify both state and stored data, although independent digests
+cause partial tampering to fail closed.
+
 ## Linux boundary
 
 The `linux-landlock` backend uses several complementary controls:
@@ -108,8 +149,9 @@ The `linux-landlock` backend uses several complementary controls:
    a network namespace when the host permits loopback setup. The root starts
    empty; only runtime files, synthetic `/proc` and `/dev`, a tmpfs `/tmp`, the
    init helper, and an optional workspace bind are exposed.
-2. The workspace is mounted read-only unless a filesystem-write capability is
-   admitted.
+2. Direct workspaces are mounted read-only unless a filesystem-write capability
+   is admitted. Transactional workspaces are private tmpfs mounts populated
+   from the bound base snapshot; the source is never mounted.
 3. The init helper resolves the entrypoint, applies CPU, address-space, and
    process-count rlimits, installs a Landlock ruleset, installs `no_new_privs`
    and a seccomp denylist that blocks socket creation and network I/O, then
@@ -121,6 +163,15 @@ The `linux-landlock` backend uses several complementary controls:
    all pipes to close. It also kills remaining descendants when the direct task
    leader exits, preventing inherited pipes from extending execution past the
    leader lifetime.
+6. For transactional execution, a trusted outer init waits for the restricted
+   task init, kills any remaining PID-namespace descendants, captures the
+   result snapshot, and only then returns the task's original exit status.
+
+When `disk_write_bytes` is configured, Bubblewrap sizes the `/workspace` tmpfs
+before mounting it. This is a hard total capacity for base contents, filesystem
+metadata, and task-created data. It is not cumulative bytes written. Admission
+conservatively reserves room for the base and rejects obviously undersized
+quotas; tmpfs itself is the enforcement boundary during execution.
 
 Backend discovery executes a minimal Bubblewrap probe. If host policy blocks
 the required user or mount namespace, the backend reports itself unavailable
@@ -134,8 +185,8 @@ Wildcard executable capabilities are rejected by this backend.
 
 | Capability or limit | Secure Linux backend | Unsafe local backend |
 | --- | --- | --- |
-| `fs.read:/workspace/...` | Landlock + read-only bind | Not enforced |
-| `fs.write:/workspace/...` | Landlock + writable bind | Not enforced |
+| `fs.read:/workspace/...` | Landlock + direct read-only bind or transactional tmpfs | Not enforced |
+| `fs.write:/workspace/...` | Landlock + direct writable bind or transactional tmpfs | Not enforced |
 | Exact `proc.spawn` | Landlock execute rule | Not enforced |
 | Wildcard `proc.spawn` | Rejected before spawn | Not enforced |
 | `net.connect` | Rejected; seccomp denies networking syscalls, with an additional network namespace when available | Not enforced |
@@ -147,7 +198,7 @@ Wildcard executable capabilities are rejected by this backend.
 | Memory | Conservative address-space ceiling | Not enforced |
 | Process count | PID namespace + `RLIMIT_NPROC` | Not enforced |
 | Captured output | Concurrent shared byte budget | Concurrent shared byte budget |
-| Total disk writes | Rejected; quota backend not implemented | Not enforced |
+| Transactional workspace capacity | Sized tmpfs; includes base, metadata, and results | Not enforced |
 | Network egress bytes | Trivially zero because networking is disabled | Not enforced |
 
 ## Known limitations and next steps
@@ -163,9 +214,9 @@ mounted sockets.
 
 The memory ceiling uses address space, which is stricter than a resident-memory
 ceiling. A delegated cgroup v2 controller should eventually provide more useful
-memory and process accounting. Total disk writes require a quota-backed or
-brokered workspace. All three stay fail-closed until their enforcement is
-implemented.
+memory and process accounting. The tmpfs quota controls occupied workspace
+capacity, not cumulative write amplification or I/O bandwidth; those would
+require additional kernel accounting.
 
 The local control store is not a distributed scheduler. It provides durable
 single-host requests and leases, but does not provide remote worker
@@ -178,7 +229,11 @@ example, every kernel ABI does not mediate every `stat`-family operation). The
 mount namespace remains the outer boundary that prevents resolving arbitrary
 host paths.
 
-The snapshot crate remains a prototype and is not part of the current security
-boundary. A future transactional workspace should capture pre-run state, run in
-a quota-backed staging layer, compute a diff, and require explicit apply or
-rollback.
+Snapshot capture requires a quiescent-enough source tree: concurrent source
+mutation during hashing normally fails through digest or size checks, but there
+is no filesystem-wide atomic snapshot primitive. Apply therefore still checks
+the complete admitted base digest immediately before recording its intent.
+Snapshots preserve regular-file contents, directories, symlinks, and Unix mode
+bits. They intentionally do not model ownership, timestamps, extended
+attributes, ACLs, sparse allocation, or hard-link identity. Workloads that rely
+on those properties need a future filesystem-native snapshot backend.

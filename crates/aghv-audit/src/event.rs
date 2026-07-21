@@ -3,6 +3,7 @@
 use aghv_core::{Capability, ResourceLimits, TaskId, TaskStatus, TerminationReason};
 use aghv_executor::ExecutionRequirements;
 use aghv_policy::PolicyEvaluation;
+use aghv_snapshot::{ChangeSummary, SnapshotId};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -84,6 +85,53 @@ pub enum AuditEvent {
         stage: String,
         error: String,
     },
+    WorkspacePrepared {
+        task_id: TaskId,
+        base_snapshot_id: SnapshotId,
+        base_root_digest: String,
+        result_snapshot_id: SnapshotId,
+        workspace_quota_bytes: Option<u64>,
+    },
+    WorkspaceChangesCaptured {
+        task_id: TaskId,
+        base_snapshot_id: SnapshotId,
+        result_snapshot_id: SnapshotId,
+        result_root_digest: String,
+        changeset_digest: String,
+        summary: ChangeSummary,
+    },
+    WorkspaceApplyStarted {
+        task_id: TaskId,
+        changeset_digest: String,
+        expected_root_digest: String,
+    },
+    WorkspaceApplied {
+        task_id: TaskId,
+        snapshot_id: SnapshotId,
+        root_digest: String,
+    },
+    WorkspaceRollbackStarted {
+        task_id: TaskId,
+        base_snapshot_id: SnapshotId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_root_digest: Option<String>,
+    },
+    WorkspaceRolledBack {
+        task_id: TaskId,
+        snapshot_id: SnapshotId,
+        root_digest: String,
+        restored_source: bool,
+    },
+    WorkspaceTransactionAborted {
+        task_id: TaskId,
+        reason: String,
+    },
+    TaskReplayed {
+        task_id: TaskId,
+        source_task_id: TaskId,
+        base_snapshot_id: SnapshotId,
+    },
+    /// Legacy version-1 snapshot event retained for log compatibility.
     Snapshot {
         task_id: TaskId,
         snapshot_id: String,
@@ -105,6 +153,14 @@ impl AuditEvent {
             | Self::ExecutionRecovered { task_id, .. }
             | Self::TaskFinished { task_id, .. }
             | Self::TaskFailed { task_id, .. }
+            | Self::WorkspacePrepared { task_id, .. }
+            | Self::WorkspaceChangesCaptured { task_id, .. }
+            | Self::WorkspaceApplyStarted { task_id, .. }
+            | Self::WorkspaceApplied { task_id, .. }
+            | Self::WorkspaceRollbackStarted { task_id, .. }
+            | Self::WorkspaceRolledBack { task_id, .. }
+            | Self::WorkspaceTransactionAborted { task_id, .. }
+            | Self::TaskReplayed { task_id, .. }
             | Self::Snapshot { task_id, .. } => *task_id,
         }
     }

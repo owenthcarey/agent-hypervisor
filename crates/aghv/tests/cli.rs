@@ -72,6 +72,46 @@ fn execute_unsafe_task(state: &std::path::Path, audit: &std::path::Path, task_id
     ])
 }
 
+fn approve_task(state: &std::path::Path, audit: &std::path::Path, task_id: &str) {
+    let output = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "approve",
+        task_id,
+        "--reason",
+        "transaction reviewed by integration test",
+        "--yes",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_task_command(
+    state: &std::path::Path,
+    audit: &std::path::Path,
+    command: &str,
+    task_id: &str,
+    additional: &[&str],
+) -> Output {
+    let mut arguments = vec![
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        command,
+        task_id,
+    ];
+    arguments.extend_from_slice(additional);
+    run(&arguments)
+}
+
 fn verify_durable_task(state: &std::path::Path, task_id: &str) -> serde_json::Value {
     let output = run(&[
         "task",
@@ -181,6 +221,32 @@ fn audit_log_cannot_be_placed_inside_the_workspace() {
     assert!(!output.status.success());
     assert!(String::from_utf8_lossy(&output.stderr).contains("inside workspace"));
     let _ignored = fs::remove_dir_all(workspace);
+}
+
+#[test]
+fn workspace_cannot_overlap_the_durable_control_store() {
+    let directory = temporary_directory("control-overlap");
+    let state = directory.join("state");
+    let audit = directory.join("audit.jsonl");
+    fs::create_dir_all(&state).unwrap();
+    let output = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        state.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--",
+        "true",
+    ]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("overlaps workspace"));
+    let _ignored = fs::remove_dir_all(directory);
 }
 
 #[test]
@@ -318,6 +384,198 @@ fn durable_task_is_approved_and_executed_across_processes() {
     assert_eq!(verified["status"], "completed");
     assert!(verified["audit_events"].as_u64().unwrap() >= 10);
     assert!(aghv_audit::verify_file(&audit).is_ok());
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn transactional_workspace_stages_applies_rolls_back_and_replays() {
+    let directory = temporary_directory("transaction-lifecycle");
+    let (workspace, state, audit) = task_paths(&directory);
+    fs::write(workspace.join("original.txt"), "original\n").unwrap();
+    fs::write(workspace.join("removed.txt"), "remove me\n").unwrap();
+
+    let submitted = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--grant",
+        "fs.write:/workspace/**",
+        "--",
+        "sh",
+        "-c",
+        "printf 'changed\\n' > original.txt; printf 'added\\n' > added.txt; rm removed.txt",
+    ]);
+    assert!(
+        submitted.status.success(),
+        "{}",
+        String::from_utf8_lossy(&submitted.stderr)
+    );
+    let submitted: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let task_id = submitted["task"]["request"]["task"]["id"].as_str().unwrap();
+    let base_snapshot_id = submitted["task"]["state"]["workspace_transaction"]["base_snapshot"]
+        ["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(
+        submitted["task"]["request"]["requirements"]["workspace_mode"],
+        "transactional"
+    );
+
+    approve_task(&state, &audit, task_id);
+    let executed = execute_unsafe_task(&state, &audit, task_id);
+    assert!(
+        executed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&executed.stderr)
+    );
+
+    // Transactional execution never mutates the source tree directly.
+    assert_eq!(
+        fs::read_to_string(workspace.join("original.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("removed.txt")).unwrap(),
+        "remove me\n"
+    );
+    assert!(!workspace.join("added.txt").exists());
+
+    let diff = run_task_command(&state, &audit, "diff", task_id, &[]);
+    assert!(diff.status.success());
+    let diff: serde_json::Value = serde_json::from_slice(&diff.stdout).unwrap();
+    assert_eq!(diff["summary"]["added"], 1);
+    assert_eq!(diff["summary"]["removed"], 1);
+    assert_eq!(diff["summary"]["modified"], 1);
+    let snapshots = run_task_command(&state, &audit, "snapshots", task_id, &[]);
+    assert!(snapshots.status.success());
+    let snapshots: serde_json::Value = serde_json::from_slice(&snapshots.stdout).unwrap();
+    assert_eq!(snapshots.as_array().unwrap().len(), 2);
+    assert_eq!(snapshots[0]["id"], base_snapshot_id);
+
+    let apply = run_task_command(&state, &audit, "apply", task_id, &["--yes"]);
+    assert!(
+        apply.status.success(),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    let applied: serde_json::Value = serde_json::from_slice(&apply.stdout).unwrap();
+    assert_eq!(
+        applied["state"]["workspace_transaction"]["status"],
+        "applied"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("original.txt")).unwrap(),
+        "changed\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("added.txt")).unwrap(),
+        "added\n"
+    );
+    assert!(!workspace.join("removed.txt").exists());
+
+    let rollback = run_task_command(&state, &audit, "rollback", task_id, &["--yes"]);
+    assert!(
+        rollback.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rollback.stderr)
+    );
+    let rolled_back: serde_json::Value = serde_json::from_slice(&rollback.stdout).unwrap();
+    assert_eq!(
+        rolled_back["state"]["workspace_transaction"]["status"],
+        "rolled_back"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("original.txt")).unwrap(),
+        "original\n"
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("removed.txt")).unwrap(),
+        "remove me\n"
+    );
+    assert!(!workspace.join("added.txt").exists());
+
+    let replay = run_task_command(&state, &audit, "replay", task_id, &[]);
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    let replay: serde_json::Value = serde_json::from_slice(&replay.stdout).unwrap();
+    assert_ne!(
+        replay["task"]["request"]["task"]["id"],
+        submitted["task"]["request"]["task"]["id"]
+    );
+    assert_eq!(
+        replay["task"]["request"]["requirements"]["transaction"]["base_snapshot"]["id"],
+        base_snapshot_id
+    );
+    assert_eq!(
+        replay["task"]["request"]["task"]["metadata"]["aghv.replay.source_task"],
+        task_id
+    );
+
+    assert!(aghv_audit::verify_file(&audit).is_ok());
+    let _ignored = fs::remove_dir_all(directory);
+}
+
+#[test]
+fn transactional_apply_rejects_source_workspace_drift() {
+    let directory = temporary_directory("transaction-drift");
+    let (workspace, state, audit) = task_paths(&directory);
+    fs::write(workspace.join("file.txt"), "base").unwrap();
+    let submitted = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--backend",
+        "unsafe-local",
+        "--allow-unsafe",
+        "--grant",
+        "fs.write:/workspace/**",
+        "--",
+        "sh",
+        "-c",
+        "printf staged > file.txt",
+    ]);
+    assert!(submitted.status.success());
+    let submitted: serde_json::Value = serde_json::from_slice(&submitted.stdout).unwrap();
+    let task_id = submitted["task"]["request"]["task"]["id"].as_str().unwrap();
+    approve_task(&state, &audit, task_id);
+    assert!(execute_unsafe_task(&state, &audit, task_id)
+        .status
+        .success());
+
+    fs::write(workspace.join("file.txt"), "operator edit").unwrap();
+    let apply = run_task_command(&state, &audit, "apply", task_id, &["--yes"]);
+    assert!(!apply.status.success());
+    assert!(
+        String::from_utf8_lossy(&apply.stderr).contains("workspace changed"),
+        "{}",
+        String::from_utf8_lossy(&apply.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("file.txt")).unwrap(),
+        "operator edit"
+    );
+    let shown = run_task_command(&state, &audit, "show", task_id, &[]);
+    let shown: serde_json::Value = serde_json::from_slice(&shown.stdout).unwrap();
+    assert_eq!(
+        shown["state"]["workspace_transaction"]["status"],
+        "changes_captured"
+    );
     let _ignored = fs::remove_dir_all(directory);
 }
 
@@ -628,8 +886,7 @@ fn recovery_terminates_the_abandoned_worker_process_group() {
         String::from_utf8_lossy(&recovered.stderr)
     );
     let recovered: serde_json::Value = serde_json::from_slice(&recovered.stdout).unwrap();
-    assert_eq!(recovered["state"]["status"], "failed");
-    assert!(recovered["state"]["lease"].is_null());
+    assert_recovered_transaction(&recovered);
     assert!(!process_group_is_alive(process_group));
     assert!(aghv_audit::verify_file(&audit).is_ok());
     let _ignored = fs::remove_dir_all(directory);
@@ -641,6 +898,16 @@ fn process_group_is_alive(process_group: u32) -> bool {
     // SAFETY: signal zero only checks whether the recorded test process group exists.
     let result = unsafe { libc::kill(-process_group, 0) };
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+fn assert_recovered_transaction(recovered: &serde_json::Value) {
+    assert_eq!(recovered["state"]["status"], "failed");
+    assert!(recovered["state"]["lease"].is_null());
+    assert_eq!(
+        recovered["state"]["workspace_transaction"]["status"],
+        "aborted"
+    );
 }
 
 #[test]
@@ -728,6 +995,53 @@ fn secure_backend_enforces_workspace_visibility() {
     ]);
     assert!(!denied.status.success());
     assert!(!String::from_utf8_lossy(&denied.stdout).contains("root:"));
+
+    let state = directory.join("state");
+    let quota_submit = run(&[
+        "task",
+        "--state-dir",
+        state.to_str().unwrap(),
+        "--audit-log",
+        audit.to_str().unwrap(),
+        "submit",
+        "--workspace",
+        workspace.to_str().unwrap(),
+        "--disk-write-mib",
+        "2",
+        "--grant",
+        "fs.write:/workspace/**",
+        "--",
+        "sh",
+        "-c",
+        "i=0; while [ \"$i\" -lt 50000 ]; do printf 0123456789012345678901234567890123456789012345678901234567890123 || exit 42; i=$((i+1)); done > /workspace/quota.bin",
+    ]);
+    assert!(
+        quota_submit.status.success(),
+        "{}",
+        String::from_utf8_lossy(&quota_submit.stderr)
+    );
+    let quota_submit: serde_json::Value = serde_json::from_slice(&quota_submit.stdout).unwrap();
+    let quota_task_id = quota_submit["task"]["request"]["task"]["id"]
+        .as_str()
+        .unwrap();
+    assert_eq!(quota_submit["task"]["state"]["status"], "ready");
+    let quota_execute = run_task_command(&state, &audit, "execute", quota_task_id, &["--json"]);
+    assert!(!quota_execute.status.success());
+    assert!(!workspace.join("quota.bin").exists());
+    let quota_task = run_task_command(&state, &audit, "show", quota_task_id, &[]);
+    let quota_task: serde_json::Value = serde_json::from_slice(&quota_task.stdout).unwrap();
+    assert_eq!(quota_task["state"]["status"], "failed");
+    assert_eq!(
+        quota_task["state"]["workspace_transaction"]["status"],
+        "changes_captured"
+    );
+    assert!(
+        quota_task["state"]["workspace_transaction"]["changeset"]["summary"]
+            ["resulting_file_bytes"]
+            .as_u64()
+            .unwrap()
+            < 3_200_000
+    );
     assert!(aghv_audit::verify_file(&audit).is_ok());
     let _ignored = fs::remove_dir_all(directory);
 }

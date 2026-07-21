@@ -6,6 +6,7 @@ mod supervisor;
 
 use aghv_core::{CapabilityKind, TaskId};
 use aghv_executor::ExecutionPlan;
+use aghv_snapshot::SnapshotRef;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -54,6 +55,8 @@ pub struct ExecutionReport {
     pub stdout_sha256: String,
     pub stderr_sha256: String,
     pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_snapshot: Option<SnapshotRef>,
     pub started_at: DateTime<Utc>,
     pub finished_at: DateTime<Utc>,
 }

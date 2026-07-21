@@ -2,7 +2,8 @@
 
 use std::process::Command;
 
-use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity};
+use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity, WorkspaceMode};
+use aghv_snapshot::{FileSnapshotStore, SnapshotRef};
 
 use crate::supervisor::supervise;
 use crate::{
@@ -34,6 +35,13 @@ impl Sandbox for UnsafeLocalProcessSandbox {
             plan_rejections
                 .push("execution plan is not bound to the explicitly unsafe backend class".into());
         }
+        if matches!(
+            plan.requirements().workspace_mode,
+            WorkspaceMode::Transactional
+        ) && plan.transaction().is_none()
+        {
+            plan_rejections.push("transactional plan has no snapshot binding".into());
+        }
         BackendSupport {
             backend: self.backend_name().into(),
             security_level: SecurityLevel::Unsafe,
@@ -63,13 +71,38 @@ impl Sandbox for UnsafeLocalProcessSandbox {
             .command
             .split_first()
             .ok_or_else(|| SandboxError::Setup("empty command".into()))?;
+        let transaction = plan.transaction();
+        let current_directory = if let Some(binding) = transaction {
+            let store = FileSnapshotStore::open(&binding.snapshot_store)
+                .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+            store
+                .materialize(&binding.base_snapshot, &binding.work_directory)
+                .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+            binding.work_directory.as_path()
+        } else {
+            plan.workspace()
+        };
         let mut command = Command::new(program);
         command
             .args(arguments)
-            .current_dir(plan.workspace())
+            .current_dir(current_directory)
             .env_clear()
             .env("PATH", std::env::var("PATH").unwrap_or_default());
-        supervise(command, plan, self.backend_name(), control)
+        let mut report = supervise(command, plan, self.backend_name(), control)?;
+        if let Some(binding) = transaction {
+            let store = FileSnapshotStore::open(&binding.snapshot_store)
+                .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+            let snapshot = store
+                .capture_with_id(
+                    binding.result_snapshot_id,
+                    plan.spec().id,
+                    "workspace-result",
+                    &binding.work_directory,
+                )
+                .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+            report.workspace_snapshot = Some(SnapshotRef::from(&snapshot));
+        }
+        Ok(report)
     }
 }
 

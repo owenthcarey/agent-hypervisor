@@ -10,7 +10,9 @@ use std::process::{Command, Stdio};
 use aghv_core::Capability;
 #[cfg(target_os = "linux")]
 use aghv_core::{CapabilityKind, ResourceLimits};
-use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity};
+use aghv_executor::{BackendClass, ExecutionPlan, MinimumSecurity, WorkspaceMode};
+#[cfg(target_os = "linux")]
+use aghv_snapshot::{FileSnapshotStore, SnapshotError, SnapshotId, SnapshotRef};
 #[cfg(target_os = "linux")]
 use serde::{Deserialize, Serialize};
 
@@ -112,7 +114,15 @@ impl Sandbox for LinuxSandbox {
                         || path.starts_with("/workspace/")
                         || path.starts_with("/workspace/*");
                     if supported_scope {
-                        if let Err(error) = validate_workspace_scope(plan.workspace(), path) {
+                        let validation = match plan.requirements().workspace_mode {
+                            WorkspaceMode::Direct => {
+                                validate_workspace_scope(plan.workspace(), path)
+                            }
+                            WorkspaceMode::Transactional => {
+                                validate_transactional_scope(plan, path)
+                            }
+                        };
+                        if let Err(error) = validation {
                             support.plan_rejections.push(error);
                         }
                     }
@@ -132,9 +142,37 @@ impl Sandbox for LinuxSandbox {
             }
         }
         if plan.spec().limits.disk_write_bytes.is_some() {
-            support
-                .unsupported_limits
-                .push("disk_write_bytes requires a quota-backed workspace".into());
+            if plan.requirements().workspace_mode != WorkspaceMode::Transactional {
+                support
+                    .unsupported_limits
+                    .push("disk_write_bytes requires transactional workspace mode".into());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(bwrap) = find_in_path("bwrap") {
+                if !sized_tmpfs_available(&bwrap) {
+                    support.plan_rejections.push(
+                        "Bubblewrap could not construct a byte-limited transactional tmpfs".into(),
+                    );
+                }
+            }
+        }
+        if plan.requirements().workspace_mode == WorkspaceMode::Transactional {
+            if plan.transaction().is_none() {
+                support
+                    .plan_rejections
+                    .push("transactional plan has no snapshot binding".into());
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(binding) = plan.transaction() {
+                match FileSnapshotStore::open(&binding.snapshot_store)
+                    .and_then(|store| store.verify_ref(&binding.base_snapshot))
+                {
+                    Ok(_) => {}
+                    Err(error) => support
+                        .plan_rejections
+                        .push(format!("transaction base snapshot is invalid: {error}")),
+                }
+            }
         }
         if !self.helper_executable.is_file() {
             support.available = false;
@@ -160,7 +198,29 @@ impl Sandbox for LinuxSandbox {
         {
             let staged_helper = StagedHelper::create(&self.helper_executable, plan.spec().id)?;
             let command = build_bwrap_command(plan, staged_helper.path())?;
-            supervise(command, plan, self.backend_name(), control)
+            let mut report = supervise(command, plan, self.backend_name(), control)?;
+            if let Some(binding) = plan.transaction() {
+                let store = FileSnapshotStore::open(&binding.snapshot_store)
+                    .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+                match store.load(binding.result_snapshot_id) {
+                    Ok(snapshot) => {
+                        if snapshot.task_id != plan.spec().id {
+                            return Err(SandboxError::Workspace(
+                                "result snapshot belongs to another task".into(),
+                            ));
+                        }
+                        report.workspace_snapshot = Some(SnapshotRef::from(&snapshot));
+                    }
+                    Err(SnapshotError::NotFound(_))
+                        if matches!(
+                            report.termination,
+                            crate::TerminationReason::WallTimeExceeded
+                                | crate::TerminationReason::Cancelled
+                        ) => {}
+                    Err(error) => return Err(SandboxError::Workspace(error.to_string())),
+                }
+            }
+            Ok(report)
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -256,12 +316,56 @@ fn validate_workspace_scope(workspace: &Path, pattern: &str) -> Result<(), Strin
     Ok(())
 }
 
+fn validate_transactional_scope(plan: &ExecutionPlan, pattern: &str) -> Result<(), String> {
+    let binding = plan
+        .transaction()
+        .ok_or_else(|| "transactional plan has no snapshot binding".to_owned())?;
+    let root = pattern
+        .strip_suffix("/**")
+        .or_else(|| pattern.strip_suffix("/*"))
+        .unwrap_or(pattern);
+    if root == "/workspace" {
+        return Ok(());
+    }
+    let relative = root
+        .strip_prefix("/workspace/")
+        .ok_or_else(|| format!("filesystem capability is outside /workspace: {pattern}"))?;
+    let store = aghv_snapshot::FileSnapshotStore::open(&binding.snapshot_store)
+        .map_err(|error| error.to_string())?;
+    let snapshot = store
+        .verify_ref(&binding.base_snapshot)
+        .map_err(|error| error.to_string())?;
+    let entry = snapshot
+        .entries
+        .iter()
+        .find(|entry| entry.path == relative)
+        .ok_or_else(|| {
+            format!("filesystem capability root /workspace/{relative} is unavailable")
+        })?;
+    if matches!(entry.kind, aghv_snapshot::EntryKind::Symlink { .. }) {
+        return Err(format!(
+            "filesystem capability root /workspace/{relative} may not be a symlink"
+        ));
+    }
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SandboxInitConfig {
     command: Vec<String>,
     capabilities: Vec<Capability>,
     limits: ResourceLimits,
+    transaction: Option<SandboxTransactionConfig>,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SandboxTransactionConfig {
+    task_id: aghv_core::TaskId,
+    snapshot_store: PathBuf,
+    base_snapshot: SnapshotRef,
+    result_snapshot_id: SnapshotId,
 }
 
 #[cfg(target_os = "linux")]
@@ -272,6 +376,12 @@ fn build_bwrap_command(plan: &ExecutionPlan, helper: &Path) -> Result<Command, S
         command: plan.spec().command.clone(),
         capabilities: plan.capabilities().iter().cloned().collect(),
         limits: effective_limits(&plan.spec().limits),
+        transaction: plan.transaction().map(|binding| SandboxTransactionConfig {
+            task_id: plan.spec().id,
+            snapshot_store: PathBuf::from("/run/aghv/snapshots"),
+            base_snapshot: binding.base_snapshot.clone(),
+            result_snapshot_id: binding.result_snapshot_id,
+        }),
     };
     let config = serde_json::to_string(&config)
         .map_err(|error| SandboxError::Setup(format!("serialize init config: {error}")))?;
@@ -309,11 +419,28 @@ fn build_bwrap_command(plan: &ExecutionPlan, helper: &Path) -> Result<Command, S
     ]);
     add_runtime_mounts(&mut command);
 
-    let has_read = plan.capabilities().contains_kind(CapabilityKind::FsRead);
-    let has_write = plan.capabilities().contains_kind(CapabilityKind::FsWrite);
-    if has_read || has_write {
-        command.arg(if has_write { "--bind" } else { "--ro-bind" });
-        command.arg(plan.workspace()).arg("/workspace");
+    match plan.requirements().workspace_mode {
+        WorkspaceMode::Direct => {
+            let has_read = plan.capabilities().contains_kind(CapabilityKind::FsRead);
+            let has_write = plan.capabilities().contains_kind(CapabilityKind::FsWrite);
+            if has_read || has_write {
+                command.arg(if has_write { "--bind" } else { "--ro-bind" });
+                command.arg(plan.workspace()).arg("/workspace");
+            }
+        }
+        WorkspaceMode::Transactional => {
+            let binding = plan.transaction().ok_or_else(|| {
+                SandboxError::Setup("transactional plan has no snapshot binding".into())
+            })?;
+            if let Some(quota) = plan.spec().limits.disk_write_bytes {
+                command.arg("--size").arg(quota.to_string());
+            }
+            command.arg("--tmpfs").arg("/workspace");
+            command
+                .arg("--bind")
+                .arg(&binding.snapshot_store)
+                .arg("/run/aghv/snapshots");
+        }
     }
     command
         .arg("--ro-bind")
@@ -364,6 +491,25 @@ fn network_namespace_available(bwrap: &Path) -> bool {
             "--ro-bind",
             "/",
             "/",
+            "/bin/true",
+        ],
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn sized_tmpfs_available(bwrap: &Path) -> bool {
+    run_bwrap_probe(
+        bwrap,
+        &[
+            "--die-with-parent",
+            "--unshare-user",
+            "--ro-bind",
+            "/",
+            "/",
+            "--size",
+            "1048576",
+            "--tmpfs",
+            "/tmp",
             "/bin/true",
         ],
     )
@@ -443,6 +589,9 @@ fn sandbox_init_linux() -> Result<(), SandboxError> {
     std::env::remove_var("AGHV_INIT_CONFIG");
     let config: SandboxInitConfig = serde_json::from_str(&encoded)
         .map_err(|error| SandboxError::Setup(format!("parse init config: {error}")))?;
+    if let Some(transaction) = config.transaction.clone() {
+        return run_transactional_init(config, &transaction);
+    }
     let (program, arguments) = config
         .command
         .split_first()
@@ -454,6 +603,83 @@ fn sandbox_init_linux() -> Result<(), SandboxError> {
 
     let error = Command::new(program).args(arguments).exec();
     Err(SandboxError::Setup(format!("exec task command: {error}")))
+}
+
+#[cfg(target_os = "linux")]
+fn run_transactional_init(
+    mut config: SandboxInitConfig,
+    transaction: &SandboxTransactionConfig,
+) -> Result<(), SandboxError> {
+    let store = FileSnapshotStore::open(&transaction.snapshot_store)
+        .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+    store
+        .materialize(&transaction.base_snapshot, Path::new("/workspace"))
+        .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+
+    config.transaction = None;
+    let encoded = serde_json::to_string(&config)
+        .map_err(|error| SandboxError::Setup(format!("serialize task init config: {error}")))?;
+    let status = Command::new("/run/aghv/init")
+        .arg("__sandbox-init")
+        .env("AGHV_INIT_CONFIG", encoded)
+        .status()
+        .map_err(SandboxError::Spawn)?;
+    terminate_transaction_descendants()?;
+    store
+        .capture_with_id(
+            transaction.result_snapshot_id,
+            transaction.task_id,
+            "workspace-result",
+            Path::new("/workspace"),
+        )
+        .map_err(|error| SandboxError::Workspace(error.to_string()))?;
+    exit_with_status(status)
+}
+
+#[cfg(target_os = "linux")]
+fn terminate_transaction_descendants() -> Result<(), SandboxError> {
+    let current = std::process::id();
+    for entry in std::fs::read_dir("/proc")? {
+        let entry = entry?;
+        let Some(pid) = entry
+            .file_name()
+            .to_str()
+            .and_then(|value| value.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if pid <= 1 || pid == current {
+            continue;
+        }
+        let native = i32::try_from(pid).unwrap_or(i32::MAX);
+        // SAFETY: the PID came from this isolated PID namespace and SIGKILL
+        // prevents descendants from racing result capture.
+        let result = unsafe { libc::kill(native, libc::SIGKILL) };
+        if result == -1 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::ESRCH) {
+                return Err(SandboxError::Io(error));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn exit_with_status(status: std::process::ExitStatus) -> ! {
+    use std::os::unix::process::ExitStatusExt as _;
+
+    if let Some(code) = status.code() {
+        std::process::exit(code);
+    }
+    let signal = status.signal().unwrap_or(libc::SIGKILL);
+    // SAFETY: restoring the default disposition and raising the child's signal
+    // makes Bubblewrap propagate the same shell-compatible termination status.
+    unsafe {
+        libc::signal(signal, libc::SIG_DFL);
+        libc::raise(signal);
+    }
+    std::process::exit(128 + signal)
 }
 
 #[cfg(target_os = "linux")]
